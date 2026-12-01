@@ -67,13 +67,16 @@ first.
 2. **Trusted Publishing**: on crates.io, in the settings of each crate (`sptesting_macros`
    and `sptesting`), add a trusted publisher of type GitHub: repository owner `swappy-saas`,
    repository `sptesting`, workflow `release.yml` (no environment).
-3. **Owners**: add the maintainers' GitHub team as owner of both crates, so that publishing
-   does not depend on one person:
+3. **Owners**: add the GitHub team `swappy-saas/crates` as owner of both crates, so that
+   publishing does not depend on one person:
 
    ```sh
-   cargo owner --add github:swappy-saas:<team> sptesting_macros
-   cargo owner --add github:swappy-saas:<team> sptesting
+   cargo owner --add github:swappy-saas:crates -p sptesting
+   cargo owner --add github:swappy-saas:crates -p sptesting_macros
    ```
+
+   The `swappy-saas` organization must have authorized the crates.io application on GitHub, and
+   the person who adds the team must be a member of it.
 
 4. **Next releases**: bump `version` in `[workspace.package]` (and the `version` of the
    `sptesting_macros` dependency in `[workspace.dependencies]`), merge into `main`, then push a
