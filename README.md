@@ -1,0 +1,286 @@
+# sptesting
+
+Rust tests against a **real Postgres database**, on data **scenarios** written in
+[Jsonnet](https://jsonnet.org/).
+
+> **Status: work in progress.** The API may change at any time and the crates are not
+> published on crates.io yet.
+
+## Why
+
+Tests that talk to Postgres usually pay twice: once to write the fixtures (long `INSERT`
+scripts that break whenever the schema changes), and once at run time (every test rebuilds its
+data). sptesting addresses both:
+
+- **Scenarios are data, not SQL.** A scenario is a Jsonnet object of tables and rows. Rows are
+  named, reference each other with `'@table.key'`, can be nested under their parent, and only
+  need the columns the test cares about: required columns get generated values. Scenarios
+  inherit from each other through their folder layout.
+- **Scenarios are cached as Postgres templates.** Each scenario is built once into a template
+  database (from the template of its parent), and every test gets a copy with
+  `CREATE DATABASE … TEMPLATE`, which takes milliseconds. Templates are named after the hash of
+  their content: only the scenarios that changed (and their descendants) are rebuilt.
+- **Tests run on the real thing.** Real schema, real constraints, real triggers: no mocks.
+
+## Requirements
+
+- A Postgres server reachable through `DATABASE_URL`, with a **superuser** connection.
+  sptesting creates its own databases next to the one the URL names (all prefixed with `scn_`)
+  and a `NOLOGIN` read-only role, `sptesting_reader`.
+- A schema file (for instance the output of `pg_dump --schema-only`).
+- Tests use [sqlx](https://github.com/launchbadge/sqlx) (`PgPool`) and run on
+  [tokio](https://tokio.rs/).
+
+## Installation
+
+The crates are not on crates.io yet; depend on the git repository:
+
+```toml
+[dev-dependencies]
+sptesting = { git = "https://github.com/krikristoophe/sptesting" }
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] }
+```
+
+## Quick start
+
+1. A `sptesting.toml` at the root of your crate (or of any parent directory, typically the
+   workspace root). Paths are relative to this file:
+
+   ```toml
+   schema = "tests/schema.sql"
+   scenarios = "tests/scenarios"
+   # relations = "tests/relations.jsonnet"  # optional, see below
+   # retention_days = 3                     # optional, default 3, at least 1
+   ```
+
+2. A schema, `tests/schema.sql`:
+
+   ```sql
+   CREATE TABLE public.authors (
+       id serial PRIMARY KEY,
+       name text NOT NULL
+   );
+
+   CREATE TABLE public.books (
+       id serial PRIMARY KEY,
+       author_id integer NOT NULL REFERENCES public.authors(id),
+       title text NOT NULL,
+       published_on date
+   );
+   ```
+
+3. A scenario, `tests/scenarios/shelf.jsonnet`:
+
+   ```jsonnet
+   {
+     authors: {
+       ursula: { name: 'Ursula' },
+     },
+     books: {
+       earthsea: { author_id: '@authors.ursula', title: 'A Wizard of Earthsea' },
+     },
+   }
+   ```
+
+4. A test:
+
+   ```rust
+   use sptesting::{ScenarioContext, scenario};
+
+   #[scenario("shelf")]
+   async fn books_have_an_author(ctx: ScenarioContext) -> Result<(), sqlx::Error> {
+       let author: i32 = sqlx::query_scalar("SELECT author_id FROM books WHERE id = $1")
+           .bind(ctx.id::<i32>("@books.earthsea"))
+           .fetch_one(ctx.db())
+           .await?;
+       assert_eq!(author, ctx.id::<i32>("@authors.ursula"));
+       Ok(())
+   }
+   ```
+
+5. Run the tests:
+
+   ```sh
+   DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test
+   ```
+
+## The `#[scenario]` attribute
+
+```rust
+#[scenario("library/arrival")]                       // read-only, real date
+#[scenario("library/arrival", today = "2026-03-01")] // frozen date
+#[scenario("library", mut)]                          // writable copy
+```
+
+The attribute turns an `async fn(ctx: ScenarioContext)` into a `#[tokio::test]`. Other
+attributes (`#[should_panic]`, `#[ignore]`…) are kept.
+
+The test returns either `()` or `Result<(), E>` where `E: Debug`. An `Err` fails the test with
+the `Debug` rendering of the error, so the body can use `?`.
+
+`ScenarioContext` gives access to:
+
+| Method | Returns |
+| --- | --- |
+| `ctx.db()` | the `sqlx::PgPool` connected to the test database |
+| `ctx.id::<T>("@table.key")` | the id of a scenario row, as `i16`, `i32`, `i64`, `Uuid` or `String`; panics on an unknown reference |
+| `ctx.today()` | the date given by `today = "…"`, otherwise the real date (UTC) |
+| `ctx.now()` | noon UTC on `today` when it is given, otherwise the real time |
+| `ctx.database()` | the name of the test database |
+| `ctx.access()` | `Access::ReadOnly` or `Access::Mutable` |
+
+sptesting does not impose a clock abstraction: build your own from `ctx.today()` /
+`ctx.now()` and inject it into the code under test.
+
+## Scenario format
+
+A scenario file must evaluate to an object whose keys are tables of the `public` schema. Each
+table is an object of **named rows**: the key of a row (`ursula`) is its name in the scenario,
+never stored in the database.
+
+### References
+
+`'@table.key'` stands for the primary key of a row of the scenario. References work in
+foreign key columns, but also in text columns and in arrays:
+
+```jsonnet
+{
+  audit_events: {
+    created: { target: '@members.alice', member_ids: ['@members.alice', '@members.claire'] },
+  },
+}
+```
+
+A reference in a foreign key column is checked against the referenced table. Unknown tables,
+columns and rows are reported with a "did you mean …?" suggestion.
+
+### Deterministic ids
+
+Ids of rows are derived from their table and key (integers from a hash, UUID v5 for `uuid`
+primary keys), so they do not move when rows are added elsewhere. Sequences are realigned after
+loading: rows inserted by the test itself do not collide. An id written explicitly is kept.
+
+### Nested rows
+
+Rows of a table that has a foreign key to the parent table can be nested in the parent row,
+either as a list (anonymous rows) or as an object (named rows, which can be referenced):
+
+```jsonnet
+{
+  members: {
+    alice: {
+      first_name: 'Alice',
+      subscriptions: [{ start_date: '2026-01-01' }],          // anonymous rows
+      'loans.lender_id': { first_loan: { day: '2026-03-02' } }, // named rows, explicit column
+    },
+  },
+}
+```
+
+The link column is filled from the parent. When the child table has several foreign keys to
+the parent table, name the column as `'table.column'`, as for `loans` above.
+
+### Defaults and generated values
+
+Columns left out keep their `DEFAULT` (or `NULL`). A `NOT NULL` column without a default gets a
+generated value of its type. A required foreign key left unset points to a minimal parent row,
+`@table._auto`, created on the fly. Generated columns (`GENERATED ALWAYS AS … STORED`) cannot be
+written.
+
+### Relation aliases
+
+A `relations` file declares shortcuts through link tables. With
+
+```jsonnet
+{
+  'members.roles': { via: ['library_cards', 'library_card_roles'], target: 'roles' },
+}
+```
+
+a row of `members` can write `roles: ['@roles.borrower']`, and sptesting creates the rows of
+`library_cards` and `library_card_roles` that connect them.
+
+### Inheritance by folder
+
+The scenario id is its path relative to the `scenarios` folder, without the extension.
+`scenarios/library/arrival.jsonnet` (id `library/arrival`) is a child of
+`scenarios/library.jsonnet`, and must have that parent file. A child usually starts from its
+parent and extends it with Jsonnet:
+
+```jsonnet
+(import '../library.jsonnet') + {
+  members+: {
+    bruno: { first_name: 'Bruno' },
+    alice+: { email: 'alice@elsewhere.test' },  // update a row of the parent
+  },
+  audit_events: {},                              // delete all rows of a table
+}
+```
+
+The template of a child is built from the template of its parent by applying the difference
+(inserts, updates, deletes). Shared helpers can live in `.libsonnet` files: changing one
+rebuilds exactly the scenarios whose rows change.
+
+### Loading order, cycles and triggers
+
+Tables are written in foreign key order, with their triggers. For a table in a foreign key
+cycle (self-references included), the columns that close the cycle are written as `NULL` first,
+then set by an `UPDATE`. When one of those columns is `NOT NULL`, the table is written with
+`session_replication_role = replica` and its foreign keys are checked afterwards: a scenario
+that violates them is rejected.
+
+## Read-only vs `mut`
+
+By default a test is **read-only**: all the read-only tests of a scenario share a single copy,
+and connect through the `sptesting_reader` role, which can only `SELECT`. A test that writes
+fails, with a hint to add `mut`.
+
+With `mut`, the test gets its own copy, created from the template in milliseconds and dropped
+at the end of the test, even when it panics or returns an error.
+
+## Template tree and shared cache
+
+Every scenario is a node of a tree whose root is the schema alone. A node's hash covers the
+schema, the relations, the evaluated scenario and its ancestors; databases are named after it:
+
+- `scn_t_<hash>`: template of a node;
+- `scn_r_<hash>`: shared read-only copy of a scenario;
+- `scn_m_<…>`: copy of a `mut` test;
+- `scn_meta`: metadata (introspected schema, last use of each database).
+
+Because names only depend on content, several checkouts of the same repository (git
+worktrees, CI jobs on a shared server…) reuse each other's templates. Builds happen under an
+advisory lock per hash, so concurrent test processes never build the same template twice.
+
+## Cleanup and retention
+
+Every use of a scenario records the last use of its template, of the templates of its
+ancestors and of its read copy. On the first test of a process, sptesting drops:
+
+- templates and read copies unused for more than `retention_days` days (default 3);
+- interrupted builds and abandoned `mut` copies;
+- `scn_*` databases with an unrecognized name older than the retention.
+
+A database is never dropped just because the current project no longer uses it: another
+checkout may still need it.
+
+## Limitations
+
+- Only the `public` schema is introspected and loadable.
+- Read-only tests switch role with `SET ROLE`: a test that runs `RESET ROLE` gets the
+  privileges of the `DATABASE_URL` user back.
+- `DATABASE_URL` must be a superuser (databases, role, `session_replication_role`).
+
+## Development
+
+The workspace has two crates: `crates/sptesting` (the library) and
+`crates/sptesting_macros` (the `#[scenario]` attribute).
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --workspace
+```
+
+Clippy denies `unwrap` and `expect` everywhere, tests included. See [AGENTS.md](AGENTS.md) for
+the contribution conventions.
