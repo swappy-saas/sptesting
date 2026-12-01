@@ -285,6 +285,9 @@ DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --works
 Clippy denies `unwrap` and `expect` everywhere, tests included. See [AGENTS.md](AGENTS.md) for
 the contribution conventions.
 
+Releases are published to crates.io from tags `vX.Y.Z`; see the Releasing section of
+[AGENTS.md](AGENTS.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

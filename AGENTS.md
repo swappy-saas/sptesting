@@ -49,3 +49,34 @@ DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --works
 - [Conventional commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`,
   `docs:`, `refactor:`, `build:`, `chore:`…, with an optional scope (`feat(macros): …`).
 - Each commit compiles and passes clippy.
+
+## Releasing
+
+Both crates share the version of `[workspace.package]` in `Cargo.toml`; `sptesting` depends on
+`sptesting_macros` by `path` and exact `version`, so `sptesting_macros` is always published
+first.
+
+1. **First publication (manual, once)**: from an up-to-date `main`, with a crates.io token of
+   an owner account:
+
+   ```sh
+   cargo publish -p sptesting_macros
+   cargo publish -p sptesting
+   ```
+
+2. **Trusted Publishing**: on crates.io, in the settings of each crate (`sptesting_macros`
+   and `sptesting`), add a trusted publisher of type GitHub: repository owner `swappy-saas`,
+   repository `sptesting`, workflow `release.yml` (no environment).
+3. **Owners**: add the maintainers' GitHub team as owner of both crates, so that publishing
+   does not depend on one person:
+
+   ```sh
+   cargo owner --add github:swappy-saas:<team> sptesting_macros
+   cargo owner --add github:swappy-saas:<team> sptesting
+   ```
+
+4. **Next releases**: bump `version` in `[workspace.package]` (and the `version` of the
+   `sptesting_macros` dependency in `[workspace.dependencies]`), merge into `main`, then push a
+   tag `vX.Y.Z` matching that version. `.github/workflows/release.yml` checks that the tag
+   matches the crate versions, gets a short-lived token from crates.io (Trusted Publishing) and
+   publishes `sptesting_macros` then `sptesting`.

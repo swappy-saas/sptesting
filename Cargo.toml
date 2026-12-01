@@ -9,7 +9,6 @@ repository = "https://github.com/swappy-saas/sptesting"
 license = "MIT"
 keywords = ["testing", "postgres", "fixtures", "jsonnet", "sqlx"]
 categories = ["development-tools::testing", "database"]
-publish = false
 
 [workspace.dependencies]
 chrono = "0.4.45"
