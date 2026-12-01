@@ -1,0 +1,166 @@
+//! `#[scenario]` tests on the `tests/fixture` fixture (see the crate's `sptesting.toml`).
+
+use chrono::{NaiveDate, NaiveTime, Utc};
+use serde_json::json;
+use sptesting::{ScenarioContext, scenario};
+use sqlx::Row;
+use uuid::Uuid;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[scenario("library")]
+async fn scenario_rows_are_loaded_with_their_types(ctx: ScenarioContext) -> TestResult {
+    let alice: i32 = ctx.id("@members.alice");
+    let row = sqlx::query(
+        "SELECT first_name, upper_name, email, kind::text AS kind, birth_date, tags, settings, mentor_id, section_id
+         FROM members WHERE id = $1",
+    )
+    .bind(alice)
+    .fetch_one(ctx.db())
+    .await?;
+    assert_eq!(row.get::<String, _>("first_name"), "Alice");
+    assert_eq!(row.get::<String, _>("upper_name"), "ALICE");
+    assert_eq!(row.get::<String, _>("kind"), "reader", "enum default kept");
+    assert_eq!(
+        row.get::<NaiveDate, _>("birth_date"),
+        NaiveDate::from_ymd_opt(1990, 5, 4).ok_or("date")?
+    );
+    assert_eq!(row.get::<Vec<String>, _>("tags"), ["night", "weekend"]);
+    assert_eq!(
+        row.get::<serde_json::Value, _>("settings"),
+        json!({ "theme": "dark" })
+    );
+    assert_eq!(
+        row.get::<Option<i32>, _>("mentor_id"),
+        Some(ctx.id::<i32>("@members.claire"))
+    );
+    assert_eq!(
+        row.get::<Option<i32>, _>("section_id"),
+        Some(ctx.id::<i32>("@sections.fiction"))
+    );
+
+    // The sections <-> members cycle is loaded.
+    let head: Option<i32> = sqlx::query_scalar("SELECT head_member_id FROM sections WHERE id = $1")
+        .bind(ctx.id::<i32>("@sections.fiction"))
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(head, Some(ctx.id::<i32>("@members.claire")));
+
+    // Child rows (subscription) and numeric default.
+    let (fee, pickup_time): (String, Option<NaiveTime>) = sqlx::query_as(
+        "SELECT monthly_fee::text, pickup_time FROM subscriptions WHERE member_id = $1",
+    )
+    .bind(alice)
+    .fetch_one(ctx.db())
+    .await?;
+    assert_eq!(fee, "35.00");
+    assert_eq!(
+        pickup_time.map(|time| time.to_string()).as_deref(),
+        Some("07:30:00")
+    );
+
+    // References in a text column and in an array of ids.
+    let (target, member_ids): (String, Vec<i32>) =
+        sqlx::query_as("SELECT target, member_ids FROM audit_events")
+            .fetch_one(ctx.db())
+            .await?;
+    assert_eq!(target, alice.to_string());
+    assert_eq!(member_ids, [alice, ctx.id::<i32>("@members.claire")]);
+    Ok(())
+}
+
+#[scenario("library")]
+async fn relation_alias_rows_link_members_to_roles(ctx: ScenarioContext) -> TestResult {
+    let role: Uuid = ctx.id("@roles.borrower");
+    let roles: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT lcr.role_id FROM library_cards lc
+         JOIN library_card_roles lcr ON lcr.library_card_id = lc.id
+         WHERE lc.member_id = $1",
+    )
+    .bind(ctx.id::<i32>("@members.alice"))
+    .fetch_all(ctx.db())
+    .await?;
+    assert_eq!(roles, [role]);
+    assert_eq!(role.get_version_num(), 5);
+    // `library_cards.library_id` is required and not written: minimal parent `@libraries._auto`.
+    let libraries: i64 = sqlx::query_scalar("SELECT count(*) FROM libraries")
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(libraries, 2);
+    Ok(())
+}
+
+#[scenario("library/arrival", today = "2026-03-01")]
+async fn child_scenario_adds_rows_and_today_is_frozen(ctx: ScenarioContext) -> TestResult {
+    let date = NaiveDate::from_ymd_opt(2026, 3, 1).ok_or("date")?;
+    assert_eq!(ctx.today(), date);
+    assert_eq!(ctx.now().to_rfc3339(), "2026-03-01T12:00:00+00:00");
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM members")
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(members, 3);
+    let borrower: i32 = sqlx::query_scalar("SELECT borrower_id FROM loans")
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(borrower, ctx.id::<i32>("@members.bruno"));
+    let bruno_subscription: i64 = ctx.id("@subscriptions.bruno_trial");
+    let end: Option<NaiveDate> =
+        sqlx::query_scalar("SELECT end_date FROM subscriptions WHERE id = $1")
+            .bind(bruno_subscription)
+            .fetch_one(ctx.db())
+            .await?;
+    assert_eq!(end, NaiveDate::from_ymd_opt(2026, 8, 31));
+    Ok(())
+}
+
+#[scenario("library/departure")]
+async fn child_scenario_updates_and_deletes_parent_rows(ctx: ScenarioContext) -> TestResult {
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM members WHERE id = $1")
+        .bind(ctx.id::<i32>("@members.alice"))
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(email.as_deref(), Some("alice@elsewhere.test"));
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(events, 0);
+    Ok(())
+}
+
+#[scenario("library", mut)]
+async fn mut_scenario_accepts_writes(ctx: ScenarioContext) -> TestResult {
+    let library_id: i32 = ctx.id("@libraries.central");
+    let id: i32 = sqlx::query_scalar(
+        "INSERT INTO members (library_id, first_name) VALUES ($1, 'New') RETURNING id",
+    )
+    .bind(library_id)
+    .fetch_one(ctx.db())
+    .await?;
+    assert!(
+        id > ctx
+            .id::<i32>("@members.alice")
+            .max(ctx.id::<i32>("@members.claire"))
+    );
+    sqlx::query("UPDATE members SET first_name = 'Changed' WHERE id = $1")
+        .bind(ctx.id::<i32>("@members.alice"))
+        .execute(ctx.db())
+        .await?;
+    Ok(())
+}
+
+#[scenario("library")]
+#[should_panic(expected = "add `mut`")]
+async fn read_only_scenario_rejects_writes(ctx: ScenarioContext) -> TestResult {
+    sqlx::query("UPDATE members SET first_name = 'X'")
+        .execute(ctx.db())
+        .await?;
+    Ok(())
+}
+
+#[scenario("library")]
+async fn today_defaults_to_the_real_clock(ctx: ScenarioContext) -> TestResult {
+    assert_eq!(ctx.today(), Utc::now().date_naive());
+    let skew = (Utc::now() - ctx.now()).num_seconds().abs();
+    assert!(skew < 5, "now() is {skew}s away from the real clock");
+    Ok(())
+}

@@ -1,0 +1,245 @@
+//! Scenario opened by a test, and execution of a test on a scenario.
+
+use std::any::{Any, type_name};
+use std::fmt::Debug;
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::sync::Arc;
+
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
+use futures::FutureExt;
+use sqlx::PgPool;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::dataset::{Dataset, IdValue};
+use crate::project::Project;
+
+/// Access of a test to its database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Shared copy, read-only Postgres role.
+    ReadOnly,
+    /// Copy dedicated to the test, dropped at the end.
+    Mutable,
+}
+
+/// Loaded scenario, as seen by a test.
+pub struct ScenarioContext {
+    pool: PgPool,
+    dataset: Arc<Dataset>,
+    today: Option<NaiveDate>,
+    database: String,
+    access: Access,
+}
+
+/// Types into which the id of a row can be converted.
+pub trait FromId: Sized {
+    fn from_id(id: &IdValue) -> Option<Self>;
+}
+
+impl FromId for i16 {
+    fn from_id(id: &IdValue) -> Option<Self> {
+        match id {
+            IdValue::Int(value) => Self::try_from(*value).ok(),
+            IdValue::Uuid(_) | IdValue::Text(_) => None,
+        }
+    }
+}
+
+impl FromId for i32 {
+    fn from_id(id: &IdValue) -> Option<Self> {
+        match id {
+            IdValue::Int(value) => Self::try_from(*value).ok(),
+            IdValue::Uuid(_) | IdValue::Text(_) => None,
+        }
+    }
+}
+
+impl FromId for i64 {
+    fn from_id(id: &IdValue) -> Option<Self> {
+        match id {
+            IdValue::Int(value) => Some(*value),
+            IdValue::Uuid(_) | IdValue::Text(_) => None,
+        }
+    }
+}
+
+impl FromId for Uuid {
+    fn from_id(id: &IdValue) -> Option<Self> {
+        match id {
+            IdValue::Uuid(value) => Some(*value),
+            IdValue::Int(_) | IdValue::Text(_) => None,
+        }
+    }
+}
+
+impl FromId for String {
+    fn from_id(id: &IdValue) -> Option<Self> {
+        Some(id.to_sql_text())
+    }
+}
+
+/// Value returned by the body of a test: `()` or `Result<(), E>` with `E: Debug`.
+///
+/// An `Err` fails the test like a panic would, with the `Debug` rendering of the error.
+pub trait TestOutcome {
+    /// `Err` carries the failure message.
+    fn into_failure(self) -> Result<(), String>;
+}
+
+impl TestOutcome for () {
+    fn into_failure(self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl<E: Debug> TestOutcome for Result<(), E> {
+    fn into_failure(self) -> Result<(), String> {
+        self.map_err(|error| format!("test returned an error: {error:?}"))
+    }
+}
+
+impl ScenarioContext {
+    pub(crate) fn new(
+        pool: PgPool,
+        dataset: Arc<Dataset>,
+        today: Option<NaiveDate>,
+        database: String,
+        access: Access,
+    ) -> Self {
+        Self {
+            pool,
+            dataset,
+            today,
+            database,
+            access,
+        }
+    }
+
+    /// Pool connected to the database of the test.
+    pub fn db(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Id of the row `@table.key`, in the type of the column (`i32`, `i64`, `Uuid`…).
+    ///
+    /// Panics if the reference is unknown or does not convert: that is a bug in the test.
+    pub fn id<T: FromId>(&self, reference: &str) -> T {
+        let Some(id) = self.dataset.id(reference) else {
+            panic!(
+                "unknown reference `{reference}`: expected `@table.key` naming a row of the scenario"
+            );
+        };
+        match T::from_id(id) {
+            Some(value) => value,
+            None => panic!(
+                "`{reference}` has id {} which does not convert to {}",
+                id.to_sql_text(),
+                type_name::<T>()
+            ),
+        }
+    }
+
+    /// Current date of the test: the one of `today = "…"`, otherwise the real date (UTC).
+    pub fn today(&self) -> NaiveDate {
+        match self.today {
+            Some(date) => date,
+            None => Utc::now().date_naive(),
+        }
+    }
+
+    /// Current instant of the test: frozen at noon UTC on the day of `today = "…"`, otherwise
+    /// the real time. Build the clock injected into the tested code from it.
+    pub fn now(&self) -> DateTime<Utc> {
+        match self.today {
+            Some(date) => date
+                .and_time(NaiveTime::MIN + TimeDelta::hours(12))
+                .and_utc(),
+            None => Utc::now(),
+        }
+    }
+
+    /// Name of the Postgres database of the test.
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Access of the test to its database.
+    pub fn access(&self) -> Access {
+        self.access
+    }
+}
+
+/// How the body of a test failed.
+enum Failure {
+    Panic(Box<dyn Any + Send>),
+    Error(String),
+}
+
+impl Project {
+    /// Runs `body` on the scenario `scenario` (`today` freezes the date of the context). A `mut`
+    /// copy is dropped at the end even if `body` panics or returns an error; the failure is then
+    /// propagated as a panic.
+    pub async fn run<F, Fut>(
+        &self,
+        scenario: &str,
+        access: Access,
+        today: Option<NaiveDate>,
+        body: F,
+    ) where
+        F: FnOnce(ScenarioContext) -> Fut,
+        Fut: Future,
+        Fut::Output: TestOutcome,
+    {
+        let opened = match self.open_scenario(scenario, access, today).await {
+            Ok(opened) => opened,
+            Err(error) => panic!("scenario `{scenario}`: {error}"),
+        };
+        let database = opened.database.clone();
+        let failure = match AssertUnwindSafe(body(opened)).catch_unwind().await {
+            Ok(outcome) => outcome.into_failure().err().map(Failure::Error),
+            Err(payload) => Some(Failure::Panic(payload)),
+        };
+        if access == Access::Mutable
+            && let Err(error) = self.drop_copy(&database).await
+        {
+            warn!(%database, %error, "sptesting: cannot drop the test database");
+        }
+        let Some(failure) = failure else {
+            return;
+        };
+        let message = match &failure {
+            Failure::Panic(payload) => panic_message(payload.as_ref()),
+            Failure::Error(message) => Some(message.clone()),
+        };
+        if access == Access::ReadOnly
+            && let Some(message) = message
+                .as_deref()
+                .filter(|message| is_write_refusal(message))
+        {
+            panic!(
+                "{message}\n\nhint: this test writes to the database, which is read-only by default: add `mut`, e.g. #[scenario(\"{scenario}\", mut)]"
+            );
+        }
+        match failure {
+            Failure::Panic(payload) => resume_unwind(payload),
+            Failure::Error(message) => panic!("{message}"),
+        }
+    }
+}
+
+/// Write refused to the read-only role (it has SELECT on every table of `public`): not a refusal
+/// on a schema or a function, which `mut` would not fix.
+fn is_write_refusal(message: &str) -> bool {
+    message.contains("permission denied for table")
+        || message.contains("permission denied for sequence")
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> Option<String> {
+    payload.downcast_ref::<String>().cloned().or_else(|| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+    })
+}

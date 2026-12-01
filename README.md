@@ -25,7 +25,7 @@ data). sptesting addresses both:
 ## Requirements
 
 - A Postgres server reachable through `DATABASE_URL`, with a **superuser** connection.
-  sptesting creates its own databases next to the one the URL names (all prefixed with `scn_`)
+  sptesting creates its own databases next to the one the URL names (all prefixed with `sptesting_`)
   and a `NOLOGIN` read-only role, `sptesting_reader`.
 - A schema file (for instance the output of `pg_dump --schema-only`).
 - Tests use [sqlx](https://github.com/launchbadge/sqlx) (`PgPool`) and run on
@@ -37,7 +37,7 @@ The crates are not on crates.io yet; depend on the git repository:
 
 ```toml
 [dev-dependencies]
-sptesting = { git = "https://github.com/krikristoophe/sptesting" }
+sptesting = { git = "https://github.com/swappy-saas/sptesting" }
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] }
 ```
 
@@ -243,10 +243,10 @@ at the end of the test, even when it panics or returns an error.
 Every scenario is a node of a tree whose root is the schema alone. A node's hash covers the
 schema, the relations, the evaluated scenario and its ancestors; databases are named after it:
 
-- `scn_t_<hash>`: template of a node;
-- `scn_r_<hash>`: shared read-only copy of a scenario;
-- `scn_m_<…>`: copy of a `mut` test;
-- `scn_meta`: metadata (introspected schema, last use of each database).
+- `sptesting_t_<hash>`: template of a node;
+- `sptesting_r_<hash>`: shared read-only copy of a scenario;
+- `sptesting_m_<…>`: copy of a `mut` test;
+- `sptesting_meta`: metadata (introspected schema, last use of each database).
 
 Because names only depend on content, several checkouts of the same repository (git
 worktrees, CI jobs on a shared server…) reuse each other's templates. Builds happen under an
@@ -258,11 +258,11 @@ Every use of a scenario records the last use of its template, of the templates o
 ancestors and of its read copy. On the first test of a process, sptesting drops:
 
 - templates and read copies unused for more than `retention_days` days (default 3);
-- interrupted builds and abandoned `mut` copies;
-- `scn_*` databases with an unrecognized name older than the retention.
+- interrupted builds and abandoned `mut` copies.
 
-A database is never dropped just because the current project no longer uses it: another
-checkout may still need it.
+Only databases whose name follows this naming scheme are managed: any other database on the
+server, even one starting with `sptesting_`, is never touched. A database is never dropped just
+because the current project no longer uses it: another checkout may still need it.
 
 ## Limitations
 
@@ -284,3 +284,10 @@ DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --works
 
 Clippy denies `unwrap` and `expect` everywhere, tests included. See [AGENTS.md](AGENTS.md) for
 the contribution conventions.
+
+Releases are published to crates.io from tags `vX.Y.Z`; see the Releasing section of
+[AGENTS.md](AGENTS.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

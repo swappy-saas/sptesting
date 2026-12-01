@@ -1,0 +1,589 @@
+//! Template tree, selective rebuild, read-only role, `mut` copies, database sharing between
+//! projects and housekeeping by last use, against the Postgres behind `DATABASE_URL`.
+
+mod common;
+
+use std::panic::AssertUnwindSafe;
+use std::time::Instant;
+
+use futures::FutureExt;
+use futures::future::join_all;
+use sptesting::{Access, NodeStatus, SCHEMA_LABEL, ScenarioContext, ScenarioError};
+use sqlx::Connection;
+
+use common::{BoxResult, TempProject, age_usage, connect_admin, exists, unique_tag};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const T1: &str = r#"{
+  libraries: { a: { name: 'A' } },
+  members: { u1: { library_id: '@libraries.a', first_name: 'U1' } },
+}"#;
+const T2: &str = r#"(import '../t1.jsonnet') + {
+  members+: { u2: { library_id: '@libraries.a', first_name: 'U2' } },
+}"#;
+const T3: &str = r#"(import '../t1.jsonnet') + {
+  libraries+: { b: { name: 'B' } },
+}"#;
+const T4: &str = r#"(import '../t2.jsonnet') + {
+  loans: { s: { lender_id: '@members.u1', borrower_id: '@members.u2', day: '2026-01-05' } },
+}"#;
+
+fn tree() -> BoxResult<TempProject> {
+    TempProject::new(&[("t1", T1), ("t1/t2", T2), ("t1/t3", T3), ("t1/t2/t4", T4)])
+}
+
+async fn count(pool: &sqlx::PgPool, table: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+        .fetch_one(pool)
+        .await
+}
+
+#[tokio::test]
+async fn tree_is_built_in_order_and_only_the_changed_subtree_is_rebuilt() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    let plan = project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
+    let labels: Vec<&str> = plan.entries.iter().map(|entry| entry.label()).collect();
+    assert_eq!(labels, [SCHEMA_LABEL, "t1", "t1/t2", "t1/t3", "t1/t2/t4"]);
+    assert!(
+        plan.entries
+            .iter()
+            .all(|entry| entry.status == NodeStatus::ToBuild)
+    );
+    assert!(project.plan(&["t1/t2/t4", "t1/t3"]).await?.is_up_to_date());
+
+    let scenario = project
+        .open_scenario("t1/t2/t4", Access::ReadOnly, None)
+        .await?;
+    assert_eq!(count(scenario.db(), "members").await?, 2);
+    assert_eq!(count(scenario.db(), "loans").await?, 1);
+    scenario.db().close().await;
+
+    let t1_template = project.template_database("t1")?;
+    let t3_template = project.template_database("t1/t3")?;
+    let old_t2 = project.template_database("t1/t2")?;
+    let old_t4 = project.template_database("t1/t2/t4")?;
+
+    temp.write_scenario(
+        "t1/t2",
+        r#"(import '../t1.jsonnet') + {
+  members+: {
+    u2: { library_id: '@libraries.a', first_name: 'U2' },
+    u3: { library_id: '@libraries.a', first_name: 'U3' },
+  },
+}"#,
+    )?;
+    let project = temp.open()?;
+    let plan = project.plan(&["t1/t2/t4", "t1/t3"]).await?;
+    assert_eq!(plan.status_of(SCHEMA_LABEL), Some(NodeStatus::UpToDate));
+    assert_eq!(plan.status_of("t1"), Some(NodeStatus::UpToDate));
+    assert_eq!(plan.status_of("t1/t3"), Some(NodeStatus::UpToDate));
+    assert_eq!(plan.status_of("t1/t2"), Some(NodeStatus::ToRebuild));
+    assert_eq!(plan.status_of("t1/t2/t4"), Some(NodeStatus::ToRebuild));
+
+    project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
+    let databases = project.databases().await?;
+    assert!(databases.contains(&t1_template), "t1 kept");
+    assert!(databases.contains(&t3_template), "t3 kept");
+    // The old templates may belong to another worktree: only the housekeeping by last use
+    // removes them.
+    assert!(databases.contains(&old_t2), "previous t2 kept");
+    assert!(databases.contains(&old_t4), "previous t4 kept");
+    assert_ne!(project.template_database("t1/t2")?, old_t2);
+    assert_eq!(project.template_database("t1")?, t1_template);
+
+    let scenario = project
+        .open_scenario("t1/t2/t4", Access::ReadOnly, None)
+        .await?;
+    assert_eq!(count(scenario.db(), "members").await?, 3);
+    scenario.db().close().await;
+    project.purge().await?;
+    Ok(())
+}
+
+/// Changing a `.libsonnet` imported by a scenario rebuilds that scenario and its descendants,
+/// without touching the scenarios that do not import it; a change that leaves the rows
+/// untouched (formatting, unused helper) rebuilds nothing.
+#[tokio::test]
+async fn changing_an_imported_file_rebuilds_the_scenario_and_its_descendants() -> TestResult {
+    let temp = TempProject::new(&[
+        ("t1", T1),
+        (
+            "t1/t2",
+            r#"local m = import '../templates.libsonnet';
+(import '../t1.jsonnet') + { members+: { u2: m.member('U2') } }"#,
+        ),
+        ("t1/t2/t4", T4),
+        ("t1/t3", T3),
+    ])?;
+    temp.write_file(
+        "templates.libsonnet",
+        "{ member(name):: { library_id: '@libraries.a', first_name: name } }",
+    )?;
+    let project = temp.open()?;
+    project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
+
+    temp.write_file(
+        "templates.libsonnet",
+        "{
+  member(name):: { library_id: '@libraries.a', first_name: name },
+  unused(x):: x,
+}",
+    )?;
+    assert!(
+        temp.open()?
+            .plan(&["t1/t2/t4", "t1/t3"])
+            .await?
+            .is_up_to_date(),
+        "same rows, nothing to rebuild"
+    );
+
+    temp.write_file(
+        "templates.libsonnet",
+        "{ member(name):: { library_id: '@libraries.a', first_name: name + ' (template)' } }",
+    )?;
+    let project = temp.open()?;
+    let plan = project.plan(&["t1/t2/t4", "t1/t3"]).await?;
+    assert_eq!(plan.status_of("t1"), Some(NodeStatus::UpToDate));
+    assert_eq!(plan.status_of("t1/t3"), Some(NodeStatus::UpToDate));
+    assert_eq!(plan.status_of("t1/t2"), Some(NodeStatus::ToRebuild));
+    assert_eq!(plan.status_of("t1/t2/t4"), Some(NodeStatus::ToRebuild));
+
+    let scenario = project
+        .open_scenario("t1/t2/t4", Access::ReadOnly, None)
+        .await?;
+    let name: String =
+        sqlx::query_scalar("SELECT first_name FROM members WHERE first_name <> 'U1'")
+            .fetch_one(scenario.db())
+            .await?;
+    assert_eq!(name, "U2 (template)");
+    scenario.db().close().await;
+    project.purge().await?;
+    Ok(())
+}
+
+/// Triggers fire at load time, including in a self-referencing table (the column that closes
+/// the cycle is written afterwards).
+#[tokio::test]
+async fn triggers_run_when_a_self_referencing_table_is_loaded() -> TestResult {
+    let temp = TempProject::new(&[(
+        "categories",
+        r#"{
+  categories: {
+    arts: { name: 'Arts' },
+    music: { name: 'Music', parent_id: '@categories.arts' },
+  },
+}"#,
+    )])?;
+    let project = temp.open()?;
+    let scenario = project
+        .open_scenario("categories", Access::ReadOnly, None)
+        .await?;
+    let rows: Vec<(String, Option<String>, Option<i32>)> =
+        sqlx::query_as("SELECT name, label, parent_id FROM categories ORDER BY name")
+            .fetch_all(scenario.db())
+            .await?;
+    assert_eq!(
+        rows,
+        vec![
+            ("Arts".to_owned(), Some("category Arts".to_owned()), None),
+            (
+                "Music".to_owned(),
+                Some("category Music".to_owned()),
+                Some(scenario.id::<i32>("@categories.arts"))
+            ),
+        ]
+    );
+    scenario.db().close().await;
+    project.purge().await?;
+    Ok(())
+}
+
+/// Cycle closed by a NOT NULL foreign key (`books.author_id`): the table is loaded in
+/// `replica` mode then its foreign keys are checked; a scenario that violates them is rejected.
+#[tokio::test]
+async fn a_cycle_closed_by_a_not_null_key_is_loaded_then_checked() -> TestResult {
+    let temp = TempProject::new(&[
+        (
+            "shelf",
+            r#"{
+  authors: { alice: { name: 'Alice', favorite_book_id: '@books.window' } },
+  books: { window: { title: 'Window', author_id: '@authors.alice' } },
+}"#,
+        ),
+        (
+            "orphan",
+            r#"{
+  authors: { bob: { name: 'Bob' } },
+  books: { hallway: { title: 'Hallway', author_id: 999999 } },
+}"#,
+        ),
+    ])?;
+    let project = temp.open()?;
+    let scenario = project
+        .open_scenario("shelf", Access::ReadOnly, None)
+        .await?;
+    let (author, favorite): (i32, Option<i32>) = sqlx::query_as(
+        "SELECT b.author_id, a.favorite_book_id FROM books b JOIN authors a ON a.id = b.author_id",
+    )
+    .fetch_one(scenario.db())
+    .await?;
+    assert_eq!(author, scenario.id::<i32>("@authors.alice"));
+    assert_eq!(favorite, Some(scenario.id::<i32>("@books.window")));
+    scenario.db().close().await;
+
+    let Err(error) = project.prepare(&["orphan"]).await else {
+        panic!("a dangling author must be rejected");
+    };
+    assert!(
+        matches!(&error, ScenarioError::ForeignKeyViolation { table, .. } if table == "books"),
+        "{error}"
+    );
+    project.purge().await?;
+    Ok(())
+}
+
+/// Two housekeeping runs started at the same time on the same abandoned `mut` copy both
+/// succeed, like dropping a copy that is already gone.
+#[tokio::test]
+async fn concurrent_housekeeping_tolerates_an_already_dropped_copy() -> TestResult {
+    let temp = TempProject::new(&[("t1", T1)])?;
+    let first = temp.open()?;
+    let second = temp.open()?;
+    first.prepare(&["t1"]).await?;
+    let mut admin = connect_admin().await?;
+    for attempt in 0..5 {
+        let abandoned = format!("sptesting_m_1000_{}_{attempt}", std::process::id());
+        sqlx::raw_sql(&format!("CREATE DATABASE \"{abandoned}\""))
+            .execute(&mut admin)
+            .await?;
+        let (left, right) = tokio::join!(first.remove_unused(), second.remove_unused());
+        left?;
+        right?;
+        assert!(!exists(&abandoned).await?, "{abandoned} dropped");
+        first.drop_copy(&abandoned).await?;
+    }
+    admin.close().await?;
+    first.purge().await?;
+    Ok(())
+}
+
+/// Two projects (worktrees) with the same schema and scenarios share their templates and their
+/// read copies: the second one builds nothing.
+#[tokio::test]
+async fn projects_with_the_same_content_share_their_databases() -> TestResult {
+    let tag = unique_tag();
+    let first = TempProject::with_schema_tag(&tag, &[("t1", T1), ("t1/t2", T2)])?;
+    let second = TempProject::with_schema_tag(&tag, &[("t1", T1), ("t1/t2", T2)])?;
+    assert_ne!(first.root, second.root);
+    let (first, second) = (first.open()?, second.open()?);
+
+    let built = first.prepare(&["t1/t2"]).await?;
+    assert!(
+        built
+            .entries
+            .iter()
+            .all(|entry| entry.status == NodeStatus::ToBuild)
+    );
+    assert!(
+        second.plan(&["t1/t2"]).await?.is_up_to_date(),
+        "the second project reuses the templates of the first"
+    );
+    assert_eq!(
+        first.template_database("t1/t2")?,
+        second.template_database("t1/t2")?
+    );
+
+    let left = first.open_scenario("t1/t2", Access::ReadOnly, None).await?;
+    let right = second
+        .open_scenario("t1/t2", Access::ReadOnly, None)
+        .await?;
+    assert_eq!(left.database(), right.database(), "one shared read copy");
+    assert_eq!(count(right.db(), "members").await?, 2);
+    left.db().close().await;
+    right.db().close().await;
+    first.purge().await?;
+    second.purge().await?;
+    Ok(())
+}
+
+/// The housekeeping of one project does not remove the current databases of another project,
+/// even when they are absent from its own graph.
+#[tokio::test]
+async fn housekeeping_keeps_the_current_databases_of_another_project() -> TestResult {
+    let tag = unique_tag();
+    let first = TempProject::with_schema_tag(&tag, &[("t1", T1), ("t1/t2", T2)])?;
+    let second = TempProject::with_schema_tag(&tag, &[("t1", T1), ("t1/t2", T3)])?;
+    let (first, second) = (first.open()?, second.open()?);
+
+    let scenario = first.open_scenario("t1/t2", Access::ReadOnly, None).await?;
+    let first_template = first.template_database("t1/t2")?;
+    let first_copy = scenario.database().to_owned();
+    scenario.db().close().await;
+    second.prepare(&["t1/t2"]).await?;
+    let second_template = second.template_database("t1/t2")?;
+    assert_ne!(
+        first_template, second_template,
+        "different content, different names"
+    );
+
+    second.remove_unused().await?;
+    for database in [&first_template, &first_copy, &second_template] {
+        assert!(exists(database).await?, "{database} kept");
+    }
+    first.purge().await?;
+    second.purge().await?;
+    Ok(())
+}
+
+/// Housekeeping removes the templates and read copies unused for more than `retention_days`
+/// days, but not the ancestor of a recently opened scenario. Shortest allowed retention
+/// (1 day) and ages below the default retention: the housekeeping of the other tests, running
+/// at the same time on the same server, does not touch these databases.
+#[tokio::test]
+async fn unused_databases_are_dropped_after_the_retention_but_not_the_ancestors_of_a_used_one()
+-> TestResult {
+    let temp = tree()?;
+    temp.write_config("retention_days = 1\n")?;
+    let project = temp.open()?;
+    assert_eq!(project.config().retention_days, 1);
+    project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
+    let t3 = project
+        .open_scenario("t1/t3", Access::ReadOnly, None)
+        .await?;
+    let t3_copy = t3.database().to_owned();
+    t3.db().close().await;
+    let (t1, t2, t3, t4) = (
+        project.template_database("t1")?,
+        project.template_database("t1/t2")?,
+        project.template_database("t1/t3")?,
+        project.template_database("t1/t2/t4")?,
+    );
+    for database in [&t1, &t2, &t3, &t3_copy] {
+        age_usage(database, 36).await?;
+    }
+    age_usage(&t4, 12).await?;
+
+    // New process (new project): opening t2 dates t1 and t2 before its housekeeping.
+    let user = temp.open()?;
+    let scenario = user.open_scenario("t1/t2", Access::Mutable, None).await?;
+    scenario.db().close().await;
+    user.drop_copy(scenario.database()).await?;
+    assert!(exists(&t1).await?, "ancestor of a used scenario kept");
+    assert!(exists(&t2).await?, "used scenario kept");
+    assert!(exists(&t4).await?, "used within the retention, kept");
+    assert!(!exists(&t3).await?, "unused template dropped");
+    assert!(!exists(&t3_copy).await?, "unused read copy dropped");
+    user.purge().await?;
+    Ok(())
+}
+
+/// `retention_days = 0` is rejected.
+#[test]
+fn a_zero_retention_is_rejected() -> TestResult {
+    let temp = TempProject::new(&[("t1", T1)])?;
+    temp.write_config("retention_days = 0\n")?;
+    let Err(error) = sptesting::Project::open(&temp.root, "postgres://localhost/postgres") else {
+        panic!("a zero retention must be rejected");
+    };
+    assert!(
+        matches!(error, ScenarioError::InvalidRetention { .. }),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ids_are_stable_when_a_row_is_added_to_the_parent() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    let scenario = project
+        .open_scenario("t1/t2", Access::ReadOnly, None)
+        .await?;
+    let u1: i32 = scenario.id("@members.u1");
+    let stored: i32 = sqlx::query_scalar("SELECT id FROM members WHERE first_name = 'U1'")
+        .fetch_one(scenario.db())
+        .await?;
+    assert_eq!(stored, u1);
+    scenario.db().close().await;
+
+    temp.write_scenario(
+        "t1",
+        r#"{
+  libraries: { a: { name: 'A' }, aa: { name: 'AA' } },
+  members: {
+    a0: { library_id: '@libraries.aa', first_name: 'A0' },
+    u1: { library_id: '@libraries.a', first_name: 'U1' },
+  },
+}"#,
+    )?;
+    let project = temp.open()?;
+    let scenario = project
+        .open_scenario("t1/t2", Access::ReadOnly, None)
+        .await?;
+    let stored_after: i32 = sqlx::query_scalar("SELECT id FROM members WHERE first_name = 'U1'")
+        .fetch_one(scenario.db())
+        .await?;
+    assert_eq!(
+        stored_after, u1,
+        "adding rows to the parent must not move existing ids"
+    );
+    assert_eq!(scenario.id::<i32>("@members.u1"), u1);
+    assert_eq!(count(scenario.db(), "members").await?, 3);
+    scenario.db().close().await;
+    project.purge().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_role_can_only_select() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    let scenario = project.open_scenario("t1", Access::ReadOnly, None).await?;
+    let user: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(scenario.db())
+        .await?;
+    assert_eq!(user, sptesting::READER_ROLE);
+    assert_eq!(count(scenario.db(), "members").await?, 1);
+
+    let library_id: i32 = scenario.id("@libraries.a");
+    let forbidden = [
+        format!("INSERT INTO members (library_id, first_name) VALUES ({library_id}, 'X')"),
+        "UPDATE members SET first_name = 'X'".to_owned(),
+        "DELETE FROM loans".to_owned(),
+        "SELECT nextval('members_id_seq')".to_owned(),
+        "CREATE TEMP TABLE scratch (id integer)".to_owned(),
+        "CREATE TABLE scratch (id integer)".to_owned(),
+    ];
+    for statement in forbidden {
+        let Err(error) = sqlx::query(&statement).execute(scenario.db()).await else {
+            panic!("`{statement}` must be rejected for the read-only role");
+        };
+        assert!(
+            error.to_string().contains("permission denied"),
+            "{statement}: {error}"
+        );
+    }
+    scenario.db().close().await;
+    project.purge().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_write_failure_suggests_mut() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    let outcome = AssertUnwindSafe(project.run("t1", Access::ReadOnly, None, |ctx| async move {
+        sqlx::query("DELETE FROM loans").execute(ctx.db()).await?;
+        Ok::<(), sqlx::Error>(())
+    }))
+    .catch_unwind()
+    .await;
+    let Err(payload) = outcome else {
+        panic!("the write must fail");
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .ok_or("the panic payload should be a string")?;
+    assert!(message.contains("permission denied"), "{message}");
+    assert!(message.contains("add `mut`"), "{message}");
+    project.purge().await?;
+    Ok(())
+}
+
+/// Writes to a `mut` copy, then panics.
+async fn write_then_panic(ctx: ScenarioContext) -> TestResult {
+    let library_id: i32 = ctx.id("@libraries.a");
+    // Sequence realigned: an insertion without an id does not collide with generated ids.
+    sqlx::query("INSERT INTO members (library_id, first_name) VALUES ($1, 'New')")
+        .bind(library_id)
+        .execute(ctx.db())
+        .await?;
+    assert_eq!(count(ctx.db(), "members").await?, 3);
+    panic!("boom");
+}
+
+#[tokio::test]
+async fn mut_copy_is_writable_and_dropped_even_after_a_panic() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    let outcome = AssertUnwindSafe(project.run("t1/t2", Access::Mutable, None, write_then_panic))
+        .catch_unwind()
+        .await;
+    assert!(outcome.is_err());
+    let leftovers: Vec<String> = project
+        .databases()
+        .await?
+        .into_iter()
+        .filter(|name| name.contains("_m_"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Concurrent copies from the same template.
+    let scenarios =
+        join_all((0..6).map(|_| project.open_scenario("t1/t2", Access::Mutable, None))).await;
+    let mut names = Vec::new();
+    for scenario in scenarios {
+        let scenario = scenario?;
+        assert_eq!(count(scenario.db(), "members").await?, 2);
+        scenario.db().close().await;
+        names.push(scenario.database().to_owned());
+    }
+    for name in names {
+        project.drop_copy(&name).await?;
+    }
+    project.purge().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapping_errors_name_the_scenario() -> TestResult {
+    let temp = TempProject::new(&[("bad", "{ members: { u: { frist_name: 'X' } } }")])?;
+    let project = temp.open()?;
+    let Err(error) = project.prepare(&["bad"]).await else {
+        panic!("an invalid scenario must be rejected");
+    };
+    let message = error.to_string();
+    assert!(message.contains("scenario `bad`"), "{message}");
+    assert!(message.contains("did you mean `first_name`"), "{message}");
+    project.purge().await?;
+    Ok(())
+}
+
+/// Benchmark of `CREATE DATABASE ... TEMPLATE` for each copy strategy. Run with
+/// `cargo test -p sptesting --test templates -- --ignored --nocapture copy_time`.
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn copy_time() -> TestResult {
+    let temp = TempProject::new(&[("t1", T1)])?;
+    let project = temp.open()?;
+    project.prepare(&["t1"]).await?;
+    let template = project.template_database("t1")?;
+    let mut admin = connect_admin().await?;
+    for strategy in ["WAL_LOG", "FILE_COPY"] {
+        let runs = 10u32;
+        let mut total = 0.0;
+        for run in 0..runs {
+            let name = format!("{template}_bench_{run}");
+            let started = Instant::now();
+            sqlx::raw_sql(&format!(
+                "CREATE DATABASE \"{name}\" TEMPLATE \"{template}\" STRATEGY {strategy}"
+            ))
+            .execute(&mut admin)
+            .await?;
+            total += started.elapsed().as_secs_f64();
+            sqlx::raw_sql(&format!("DROP DATABASE \"{name}\""))
+                .execute(&mut admin)
+                .await?;
+        }
+        println!(
+            "{strategy}: {:.1} ms per CREATE DATABASE ... TEMPLATE ({runs} runs)",
+            total * 1000.0 / f64::from(runs)
+        );
+    }
+    admin.close().await?;
+    project.purge().await?;
+    Ok(())
+}

@@ -1,0 +1,22 @@
+[package]
+name = "sptesting_macros"
+description = "Procedural macros of sptesting (the #[scenario] test attribute)."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+chrono = { workspace = true }
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
+syn = { version = "2.0.114", features = ["full"] }
+
+[lints]
+workspace = true
