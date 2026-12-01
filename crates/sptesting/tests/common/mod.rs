@@ -118,19 +118,22 @@ pub async fn exists(database: &str) -> BoxResult<bool> {
     Ok(exists)
 }
 
-/// Moves back by `hours` hours the last use of a template (`scn_t_...`) or of a read copy
-/// (`scn_r_...`) in `scn_meta.last_used`.
+/// Moves back by `hours` hours the last use of a template (`sptesting_t_...`) or of a read copy
+/// (`sptesting_r_...`) in `sptesting_meta.last_used`.
 pub async fn age_usage(database: &str, hours: i32) -> BoxResult<()> {
     let (kind, hash) = database
-        .strip_prefix("scn_")
+        .strip_prefix("sptesting_")
         .and_then(|rest| rest.split_once('_'))
-        .ok_or("expected a database named scn_<kind>_<hash>")?;
+        .ok_or("expected a database named sptesting_<kind>_<hash>")?;
     let kind = match kind {
         "t" => "template",
         "r" => "read",
         other => return Err(format!("no usage date for kind `{other}`").into()),
     };
-    let mut meta = server_options()?.database("scn_meta").connect().await?;
+    let mut meta = server_options()?
+        .database("sptesting_meta")
+        .connect()
+        .await?;
     let updated = sqlx::query(
         "UPDATE last_used SET used_at = now() - make_interval(hours => $3) WHERE hash = $1 AND kind = $2",
     )

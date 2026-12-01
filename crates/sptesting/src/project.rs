@@ -43,7 +43,7 @@ const TEST_POOL_SIZE: u32 = 5;
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
-/// Kind of usage recorded in `scn_meta.last_used`.
+/// Kind of usage recorded in `sptesting_meta.last_used`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Usage {
     Template,
@@ -65,8 +65,7 @@ impl Usage {
             DatabaseKind::Building
             | DatabaseKind::PendingRead
             | DatabaseKind::Mutable
-            | DatabaseKind::Meta
-            | DatabaseKind::Unknown => None,
+            | DatabaseKind::Meta => None,
         }
     }
 }
@@ -273,7 +272,7 @@ impl Project {
     }
 
     /// Root template: empty database + schema file; the introspected schema is stored in
-    /// `scn_meta` (nobody ever connects to a template).
+    /// `sptesting_meta` (nobody ever connects to a template).
     async fn build_root(&self, admin: &mut PgConnection) -> Result<()> {
         let hash = self.graph.root_hash();
         let building = self.server.building_name(hash);
@@ -373,7 +372,7 @@ impl Project {
         Ok(())
     }
 
-    /// Connection to `scn_meta`, created if needed (once per process).
+    /// Connection to `sptesting_meta`, created if needed (once per process).
     async fn connect_meta(&self) -> Result<PgConnection> {
         let name = self.server.meta_name();
         self.meta_ready
@@ -635,15 +634,14 @@ impl Project {
 
     /// Server cleanup, once per process (at the first [`Project::open_scenario`]) and one
     /// process at a time (global lock). Removes:
-    /// - templates and read copies whose last use (`scn_meta.last_used`) is more than
+    /// - templates and read copies whose last use (`sptesting_meta.last_used`) is more than
     ///   `retention_days` days old, or that have none and whose database is older than that
     ///   delay;
-    /// - `scn_*` databases of unknown kind (for example with an unrecognized name) older than
-    ///   that delay;
     /// - interrupted builds (`b_`/`p_`) whose lock nobody holds;
     /// - abandoned `mut` copies (older than one hour).
     ///
-    /// A database is never removed merely because it is absent from this project's graph (it
+    /// Only databases whose name follows the naming scheme of `server.rs` are considered: any
+    /// other database is never touched. A database is never removed merely because it is absent from this project's graph (it
     /// may serve another project), nor while connections are open on it; a template or a read
     /// copy is removed only under the lock of its hash, after re-reading its last-use date.
     /// Returns the removed databases.
@@ -689,7 +687,6 @@ impl Project {
                 DatabaseKind::Mutable => {
                     is_abandoned(&database.suffix) && database.connections == 0
                 }
-                DatabaseKind::Unknown => older(database.age_seconds) && database.connections == 0,
                 DatabaseKind::Building | DatabaseKind::PendingRead => {
                     // Lock is free: no process is building this hash.
                     if self.server.try_lock_hash(meta, &database.suffix).await? {

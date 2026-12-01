@@ -254,7 +254,7 @@ async fn concurrent_housekeeping_tolerates_an_already_dropped_copy() -> TestResu
     first.prepare(&["t1"]).await?;
     let mut admin = connect_admin().await?;
     for attempt in 0..5 {
-        let abandoned = format!("scn_m_1000_{}_{attempt}", std::process::id());
+        let abandoned = format!("sptesting_m_1000_{}_{attempt}", std::process::id());
         sqlx::raw_sql(&format!("CREATE DATABASE \"{abandoned}\""))
             .execute(&mut admin)
             .await?;

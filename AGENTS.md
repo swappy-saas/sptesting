@@ -32,7 +32,7 @@ DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --works
 ```
 
 - Tests need a Postgres server reachable through `DATABASE_URL` with a **superuser**
-  connection (sptesting creates and drops its own `scn_*` databases and a read-only role).
+  connection (sptesting creates and drops its own `sptesting_*` databases and a read-only role).
 - Clippy and the tests must pass without warnings or failures.
 
 ## Compatibility rules

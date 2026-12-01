@@ -6,7 +6,7 @@
 //! - Postgres server: the one of `DATABASE_URL` (required: without it, tests fail), with a
 //!   superuser connection (creation of databases and of the read-only role, `SET ROLE`). The
 //!   database it names is only used for administration: sptesting creates its own databases next
-//!   to it, all prefixed with `scn_`. Read-only tests connect with the same identity, then switch
+//!   to it, all prefixed with `sptesting_`. Read-only tests connect with the same identity, then switch
 //!   to the `sptesting_reader` role (NOLOGIN, created when needed) with `SET ROLE`: they can only
 //!   read the tables of `public`.
 //! - Only the `public` schema is known: tables of other schemas are neither introspected nor
@@ -26,16 +26,16 @@
 //!   generates a `#[tokio::test]`: read-only on a shared copy by default, dedicated copy with
 //!   `mut`. The test returns `()` or `Result<(), E>` with `E: Debug` (an `Err` fails the test).
 //! - Databases shared between projects (e.g. git worktrees of the same repository): a template
-//!   (and its read copy) is named after the hash of its content (`scn_t_<hash>`, `scn_r_<hash>`,
+//!   (and its read copy) is named after the hash of its content (`sptesting_t_<hash>`, `sptesting_r_<hash>`,
 //!   see `server.rs`), without any reference to the project; two projects with identical schema
 //!   and scenarios reuse the same databases, built once under an advisory lock per hash.
 //! - Cleanup by last use: every opening of a scenario and every build records, in
-//!   `scn_meta.last_used`, the use of the template of the scenario and of all its ancestors (and
+//!   `sptesting_meta.last_used`, the use of the template of the scenario and of all its ancestors (and
 //!   of its read copy). On the first test of a process, templates and read copies unused for
 //!   `retention_days` days are dropped, as well as interrupted builds and abandoned `mut` copies.
 //!   A database missing from the current graph is never dropped for that reason alone: another
-//!   project may use it. `scn_*` databases with an unrecognized name have no usage date: they are
-//!   dropped when their files are older than the retention.
+//!   project may use it. Only databases whose name follows the naming scheme are managed: any
+//!   other database, even one starting with `sptesting_`, is never touched.
 //! - `ctx.today()` / `ctx.now()`: date and instant of the test (frozen at noon UTC on `today`,
 //!   otherwise the real ones), from which to build the clock injected into the tested code.
 

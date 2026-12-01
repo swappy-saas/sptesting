@@ -4,19 +4,19 @@
 //! Databases are shared by all projects (e.g. git worktrees) using the server and addressed by
 //! their content: a node's hash already covers schema, relations, scenario and ancestors, so
 //! two checkouts with identical content share the same database and different contents get
-//! different names. They all carry the `scn_` prefix:
-//! - `scn_t_<hash>` template of a graph node (`IS_TEMPLATE true`);
-//! - `scn_r_<hash>` shared read copy of a scenario;
-//! - `scn_b_<hash>` / `scn_p_<hash>` template / read copy under construction;
-//! - `scn_m_<seconds>_<pid>_<n>` copy dedicated to a `mut` test;
-//! - `scn_meta` introspected schema of each root template and last-use date of each template
-//!   and read copy (table `last_used`).
+//! different names. They all carry the `sptesting_` prefix:
+//! - `sptesting_t_<hash>` template of a graph node (`IS_TEMPLATE true`);
+//! - `sptesting_r_<hash>` shared read copy of a scenario;
+//! - `sptesting_b_<hash>` / `sptesting_p_<hash>` template / read copy under construction;
+//! - `sptesting_m_<seconds>_<pid>_<n>` copy dedicated to a `mut` test;
+//! - `sptesting_meta` introspected schema of each root template and last-use date of each
+//!   template and read copy (table `last_used`).
 //!
-//! Any other `scn_*` database (one with an unrecognized name) is of unknown kind: the cleanup
-//! removes it once it is older than the retention period.
+//! Only databases whose name follows this scheme are listed, and therefore managed: any other
+//! database, even one starting with `sptesting_`, is never touched.
 //!
-//! Advisory locks are taken on `scn_meta` (an advisory lock is scoped to one database, and
-//! `scn_meta` is the only one common to all projects, whatever the administration database of
+//! Advisory locks are taken on `sptesting_meta` (an advisory lock is scoped to one database, and
+//! `sptesting_meta` is the only one common to all projects, whatever the administration database of
 //! their `DATABASE_URL`): one per hash, exclusive to build or remove the `t_`/`r_`/`b_`/`p_`
 //! databases of that hash, shared to record their use; plus a global lock so that only one
 //! cleanup runs at a time.
@@ -39,9 +39,10 @@ pub const READER_ROLE: &str = "sptesting_reader";
 pub const SET_READER_ROLE: &str = "SET ROLE sptesting_reader";
 
 /// Prefix of all databases created by the framework.
-pub const PREFIX: &str = "scn_";
+pub const PREFIX: &str = "sptesting_";
 
-/// Length of the hash in database names (Postgres names are limited to 63 characters).
+/// Length of the hash in database names (Postgres names are limited to 63 characters: the
+/// longest name, a `mut` copy, stays below 55).
 const HASH_LENGTH: usize = 20;
 
 /// Age beyond which a `mut` copy is considered abandoned (process killed).
@@ -57,8 +58,6 @@ pub enum DatabaseKind {
     PendingRead,
     Mutable,
     Meta,
-    /// `scn_*` database whose name does not follow the current naming scheme.
-    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +65,7 @@ pub struct DatabaseInfo {
     pub name: String,
     pub kind: DatabaseKind,
     /// Truncated hash (templates, read copies and builds) or timestamp (`mut`) carried by the
-    /// name; empty for `meta` and unknown databases.
+    /// name; empty for `meta`.
     pub suffix: String,
     pub comment: Option<String>,
     /// Connections open on the database.
@@ -132,7 +131,8 @@ impl Server {
         Ok(self.admin_options(database).connect().await?)
     }
 
-    /// `scn_*` databases present on the server.
+    /// Databases of the framework present on the server: those whose name follows the naming
+    /// scheme (any other name is ignored).
     pub async fn databases(&self, conn: &mut PgConnection) -> Result<Vec<DatabaseInfo>> {
         let rows = sqlx::query(
             r#"
@@ -155,7 +155,9 @@ impl Server {
         let mut result = Vec::with_capacity(rows.len());
         for row in rows {
             let name: String = row.try_get("name")?;
-            let (kind, suffix) = parse_name(&name[PREFIX.len()..]);
+            let Some((kind, suffix)) = parse_name(&name[PREFIX.len()..]) else {
+                continue;
+            };
             result.push(DatabaseInfo {
                 comment: row.try_get("comment")?,
                 connections: row.try_get("connections")?,
@@ -314,7 +316,7 @@ impl Server {
     }
 
     /// Takes the exclusive lock of a hash (building or removing its databases) on `conn`, a
-    /// connection to `scn_meta`; it is released when the connection is closed.
+    /// connection to `sptesting_meta`; it is released when the connection is closed.
     pub async fn lock_hash(&self, conn: &mut PgConnection, hash: &str) -> Result<()> {
         sqlx::query(
             r#"
@@ -451,14 +453,13 @@ impl Server {
 /// small template databases that tests build.
 const COPY_STRATEGY: &str = "FILE_COPY";
 
-/// Kind and suffix of a database from its name (without the `scn_` prefix).
-fn parse_name(rest: &str) -> (DatabaseKind, &str) {
+/// Kind and suffix of a database from its name (without the `sptesting_` prefix); `None` when
+/// the name does not follow the naming scheme.
+fn parse_name(rest: &str) -> Option<(DatabaseKind, &str)> {
     if rest == "meta" {
-        return (DatabaseKind::Meta, "");
+        return Some((DatabaseKind::Meta, ""));
     }
-    let Some((kind, suffix)) = rest.split_once('_') else {
-        return (DatabaseKind::Unknown, "");
-    };
+    let (kind, suffix) = rest.split_once('_')?;
     let is_hash =
         suffix.len() == HASH_LENGTH && suffix.bytes().all(|byte| byte.is_ascii_hexdigit());
     let kind = match kind {
@@ -471,9 +472,9 @@ fn parse_name(rest: &str) -> (DatabaseKind, &str) {
         {
             DatabaseKind::Mutable
         }
-        _ => return (DatabaseKind::Unknown, ""),
+        _ => return None,
     };
-    (kind, suffix)
+    Some((kind, suffix))
 }
 
 /// A `mut` copy is abandoned when its timestamp (`<seconds>_<pid>_<n>`) is old.
@@ -542,33 +543,53 @@ mod tests {
         let hash = "0123456789abcdef0123";
         assert_eq!(
             parse_name(&format!("t_{hash}")),
-            (DatabaseKind::Template, hash)
+            Some((DatabaseKind::Template, hash))
         );
-        assert_eq!(parse_name(&format!("r_{hash}")), (DatabaseKind::Read, hash));
+        assert_eq!(
+            parse_name(&format!("r_{hash}")),
+            Some((DatabaseKind::Read, hash))
+        );
         assert_eq!(
             parse_name(&format!("b_{hash}")),
-            (DatabaseKind::Building, hash)
+            Some((DatabaseKind::Building, hash))
         );
         assert_eq!(
             parse_name(&format!("p_{hash}")),
-            (DatabaseKind::PendingRead, hash)
+            Some((DatabaseKind::PendingRead, hash))
         );
         assert_eq!(
             parse_name("m_1000_42_3"),
-            (DatabaseKind::Mutable, "1000_42_3")
+            Some((DatabaseKind::Mutable, "1000_42_3"))
         );
-        assert_eq!(parse_name("meta"), (DatabaseKind::Meta, ""));
-        // Unrecognized `scn_*` names: extra prefix, benchmark copies, foreign names.
-        assert_eq!(
-            parse_name(&format!("5e4a6974_t_{hash}")).0,
-            DatabaseKind::Unknown
-        );
-        assert_eq!(parse_name("5e4a6974_meta").0, DatabaseKind::Unknown);
-        assert_eq!(
-            parse_name(&format!("t_{hash}_bench_0")).0,
-            DatabaseKind::Unknown
-        );
-        assert_eq!(parse_name("m_x_1_2").0, DatabaseKind::Unknown);
-        assert_eq!(parse_name("other").0, DatabaseKind::Unknown);
+        assert_eq!(parse_name("meta"), Some((DatabaseKind::Meta, "")));
+    }
+
+    #[test]
+    fn unrecognized_names_are_not_managed() {
+        let hash = "0123456789abcdef0123";
+        for rest in [
+            format!("5e4a6974_t_{hash}"),
+            "5e4a6974_meta".to_owned(),
+            format!("t_{hash}_bench_0"),
+            "t_0123".to_owned(),
+            "m_x_1_2".to_owned(),
+            "reader".to_owned(),
+            "other".to_owned(),
+        ] {
+            assert_eq!(parse_name(&rest), None, "{rest}");
+        }
+    }
+
+    #[test]
+    fn names_fit_in_a_postgres_identifier() {
+        let hash = "f".repeat(64);
+        let longest_mut = format!("{PREFIX}m_9999999999_{}_{}", u32::MAX, u64::MAX);
+        for name in [
+            format!("{PREFIX}t_{}", short(&hash)),
+            format!("{PREFIX}meta"),
+            longest_mut,
+        ] {
+            assert!(name.len() <= 63, "{name} is {} characters long", name.len());
+        }
     }
 }
