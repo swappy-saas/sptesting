@@ -1,0 +1,4 @@
+# Test project for the framework itself (used by tests/scenarios.rs).
+schema = "tests/fixture/schema.sql"
+scenarios = "tests/fixture/scenarios"
+relations = "tests/fixture/relations.jsonnet"
