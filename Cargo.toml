@@ -5,7 +5,8 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-repository = "https://github.com/krikristoophe/sptesting"
+repository = "https://github.com/swappy-saas/sptesting"
+license = "MIT"
 keywords = ["testing", "postgres", "fixtures", "jsonnet", "sqlx"]
 categories = ["development-tools::testing", "database"]
 publish = false

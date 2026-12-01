@@ -4,6 +4,7 @@ description = "Procedural macros of sptesting (the #[scenario] test attribute)."
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+license.workspace = true
 readme = "../../README.md"
 keywords.workspace = true
 categories.workspace = true

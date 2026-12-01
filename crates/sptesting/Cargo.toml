@@ -4,6 +4,7 @@ description = "Rust tests against a real Postgres database, on data scenarios wr
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+license.workspace = true
 readme = "../../README.md"
 keywords.workspace = true
 categories.workspace = true

@@ -37,7 +37,7 @@ The crates are not on crates.io yet; depend on the git repository:
 
 ```toml
 [dev-dependencies]
-sptesting = { git = "https://github.com/krikristoophe/sptesting" }
+sptesting = { git = "https://github.com/swappy-saas/sptesting" }
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] }
 ```
 
@@ -284,3 +284,7 @@ DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --works
 
 Clippy denies `unwrap` and `expect` everywhere, tests included. See [AGENTS.md](AGENTS.md) for
 the contribution conventions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
