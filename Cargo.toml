@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sptesting_macros"]
+members = ["crates/sptesting", "crates/sptesting_macros"]
 resolver = "3"
 
 [workspace.package]

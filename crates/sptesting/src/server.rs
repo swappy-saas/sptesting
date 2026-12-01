@@ -1,0 +1,574 @@
+//! Administration operations on the Postgres server: databases named by hash, locks,
+//! read-only role.
+//!
+//! Databases are shared by all projects (e.g. git worktrees) using the server and addressed by
+//! their content: a node's hash already covers schema, relations, scenario and ancestors, so
+//! two checkouts with identical content share the same database and different contents get
+//! different names. They all carry the `scn_` prefix:
+//! - `scn_t_<hash>` template of a graph node (`IS_TEMPLATE true`);
+//! - `scn_r_<hash>` shared read copy of a scenario;
+//! - `scn_b_<hash>` / `scn_p_<hash>` template / read copy under construction;
+//! - `scn_m_<seconds>_<pid>_<n>` copy dedicated to a `mut` test;
+//! - `scn_meta` introspected schema of each root template and last-use date of each template
+//!   and read copy (table `last_used`).
+//!
+//! Any other `scn_*` database (one with an unrecognized name) is of unknown kind: the cleanup
+//! removes it once it is older than the retention period.
+//!
+//! Advisory locks are taken on `scn_meta` (an advisory lock is scoped to one database, and
+//! `scn_meta` is the only one common to all projects, whatever the administration database of
+//! their `DATABASE_URL`): one per hash, exclusive to build or remove the `t_`/`r_`/`b_`/`p_`
+//! databases of that hash, shared to record their use; plus a global lock so that only one
+//! cleanup runs at a time.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{ConnectOptions, Connection, PgConnection, Row};
+
+use crate::error::Result;
+use crate::schema::quote_ident;
+
+/// Role used by read tests (shared by all projects on the server), without login privilege:
+/// connections use the identity from `DATABASE_URL` and then `SET ROLE`.
+pub const READER_ROLE: &str = "sptesting_reader";
+
+/// Statement run on each connection of a read test (switches to `READER_ROLE`).
+pub const SET_READER_ROLE: &str = "SET ROLE sptesting_reader";
+
+/// Prefix of all databases created by the framework.
+pub const PREFIX: &str = "scn_";
+
+/// Length of the hash in database names (Postgres names are limited to 63 characters).
+const HASH_LENGTH: usize = 20;
+
+/// Age beyond which a `mut` copy is considered abandoned (process killed).
+pub const ABANDONED_COPY_SECONDS: u64 = 3600;
+
+static COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseKind {
+    Template,
+    Read,
+    Building,
+    PendingRead,
+    Mutable,
+    Meta,
+    /// `scn_*` database whose name does not follow the current naming scheme.
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseInfo {
+    pub name: String,
+    pub kind: DatabaseKind,
+    /// Truncated hash (templates, read copies and builds) or timestamp (`mut`) carried by the
+    /// name; empty for `meta` and unknown databases.
+    pub suffix: String,
+    pub comment: Option<String>,
+    /// Connections open on the database.
+    pub connections: i64,
+    /// Age of the database in seconds (modification time of its `PG_VERSION` file, written at
+    /// creation); `None` outside the default tablespace.
+    pub age_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Server {
+    admin: PgConnectOptions,
+}
+
+impl Server {
+    pub fn new(admin: PgConnectOptions) -> Self {
+        Self {
+            admin: admin.disable_statement_logging(),
+        }
+    }
+
+    pub fn template_name(&self, hash: &str) -> String {
+        format!("{PREFIX}t_{}", short(hash))
+    }
+
+    pub fn read_name(&self, hash: &str) -> String {
+        format!("{PREFIX}r_{}", short(hash))
+    }
+
+    pub fn building_name(&self, hash: &str) -> String {
+        format!("{PREFIX}b_{}", short(hash))
+    }
+
+    pub fn pending_read_name(&self, hash: &str) -> String {
+        format!("{PREFIX}p_{}", short(hash))
+    }
+
+    pub fn meta_name(&self) -> String {
+        format!("{PREFIX}meta")
+    }
+
+    /// Timestamped name of a `mut` copy: the cleanup recognizes those of a killed process.
+    pub fn mutable_name(&self) -> String {
+        let sequence = COPY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "{PREFIX}m_{}_{}_{sequence}",
+            now_seconds(),
+            std::process::id()
+        )
+    }
+
+    /// Connection options (superuser) for a database.
+    pub fn admin_options(&self, database: &str) -> PgConnectOptions {
+        self.admin.clone().database(database)
+    }
+
+    /// Connection to the administration database (the one from `DATABASE_URL`).
+    pub async fn connect_admin(&self) -> Result<PgConnection> {
+        Ok(self.admin.connect().await?)
+    }
+
+    pub async fn connect(&self, database: &str) -> Result<PgConnection> {
+        Ok(self.admin_options(database).connect().await?)
+    }
+
+    /// `scn_*` databases present on the server.
+    pub async fn databases(&self, conn: &mut PgConnection) -> Result<Vec<DatabaseInfo>> {
+        let rows = sqlx::query(
+            r#"
+            -- sptesting:list_databases
+            SELECT
+                d.datname::text AS name,
+                shobj_description(d.oid, 'pg_database') AS comment,
+                (SELECT count(*) FROM pg_stat_activity a WHERE a.datid = d.oid) AS connections,
+                EXTRACT(EPOCH FROM now() - (pg_stat_file(
+                    'base/' || d.oid || '/PG_VERSION', true
+                )).modification)::bigint AS age_seconds
+            FROM pg_database d
+            WHERE starts_with(d.datname, $1)
+            ORDER BY d.datname
+            "#,
+        )
+        .bind(PREFIX)
+        .fetch_all(conn)
+        .await?;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row.try_get("name")?;
+            let (kind, suffix) = parse_name(&name[PREFIX.len()..]);
+            result.push(DatabaseInfo {
+                comment: row.try_get("comment")?,
+                connections: row.try_get("connections")?,
+                age_seconds: row.try_get("age_seconds")?,
+                suffix: suffix.to_owned(),
+                name,
+                kind,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Does a database with this name exist?
+    pub async fn exists(&self, conn: &mut PgConnection, name: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"
+            -- sptesting:database_exists
+            SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)
+            "#,
+        )
+        .bind(name)
+        .fetch_one(conn)
+        .await?)
+    }
+
+    /// Connections open on a database (0 if it does not exist).
+    pub async fn connections(&self, conn: &mut PgConnection, name: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            r#"
+            -- sptesting:database_connections
+            SELECT count(*) FROM pg_stat_activity WHERE datname = $1
+            "#,
+        )
+        .bind(name)
+        .fetch_one(conn)
+        .await?)
+    }
+
+    /// `CREATE DATABASE name TEMPLATE template` + comment.
+    pub async fn create_database(
+        &self,
+        conn: &mut PgConnection,
+        name: &str,
+        template: &str,
+        comment: &str,
+    ) -> Result<()> {
+        sqlx::raw_sql(&format!(
+            "CREATE DATABASE {} TEMPLATE {} STRATEGY {COPY_STRATEGY}",
+            quote_ident(name),
+            quote_ident(template)
+        ))
+        .execute(&mut *conn)
+        .await?;
+        sqlx::raw_sql(&format!(
+            "COMMENT ON DATABASE {} IS {}",
+            quote_ident(name),
+            quote_literal(comment)
+        ))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Creates an empty database if it does not exist (concurrent creation by another process
+    /// is tolerated).
+    pub async fn create_database_if_missing(
+        &self,
+        conn: &mut PgConnection,
+        name: &str,
+    ) -> Result<()> {
+        if self.exists(conn, name).await? {
+            return Ok(());
+        }
+        match sqlx::raw_sql(&format!("CREATE DATABASE {}", quote_ident(name)))
+            .execute(&mut *conn)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if is_duplicate(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Drops a database (template included), terminating remaining connections. A database
+    /// that is already gone (removed by another process's cleanup) is not an error.
+    pub async fn drop_database(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
+        // Only a template must lose its status before DROP: a copy (which the cleanup of several
+        // processes may remove at the same time) is never altered, since an ALTER on a database
+        // being dropped elsewhere would cut the connection.
+        let is_template: Option<bool> = sqlx::query_scalar(
+            r#"
+            -- sptesting:is_template
+            SELECT datistemplate FROM pg_database WHERE datname = $1
+            "#,
+        )
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match is_template {
+            // Database already dropped.
+            None => return Ok(()),
+            Some(true) => {
+                // Two separate statements: DROP DATABASE refuses the implicit transaction block
+                // of a multi-statement query.
+                let unmarked = sqlx::raw_sql(&format!(
+                    "ALTER DATABASE {} IS_TEMPLATE false",
+                    quote_ident(name)
+                ))
+                .execute(&mut *conn)
+                .await;
+                match unmarked {
+                    Ok(_) => {}
+                    Err(error) if is_missing_database(&error) => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Some(false) => {}
+        }
+        let dropped = sqlx::raw_sql(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            quote_ident(name)
+        ))
+        .execute(&mut *conn)
+        .await;
+        match dropped {
+            Ok(_) => Ok(()),
+            Err(error) if is_missing_database(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn rename_database(
+        &self,
+        conn: &mut PgConnection,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        sqlx::raw_sql(&format!(
+            "ALTER DATABASE {} RENAME TO {}",
+            quote_ident(from),
+            quote_ident(to)
+        ))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_template(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
+        sqlx::raw_sql(&format!(
+            "ALTER DATABASE {} IS_TEMPLATE true",
+            quote_ident(name)
+        ))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Takes the exclusive lock of a hash (building or removing its databases) on `conn`, a
+    /// connection to `scn_meta`; it is released when the connection is closed.
+    pub async fn lock_hash(&self, conn: &mut PgConnection, hash: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            -- sptesting:lock_hash
+            SELECT pg_advisory_lock($1)
+            "#,
+        )
+        .bind(hash_lock_key(hash))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Tries to take the exclusive lock of a hash on `conn` without waiting (release it with
+    /// [`Server::unlock_hash`]).
+    pub async fn try_lock_hash(&self, conn: &mut PgConnection, hash: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"
+            -- sptesting:try_lock_hash
+            SELECT pg_try_advisory_lock($1)
+            "#,
+        )
+        .bind(hash_lock_key(hash))
+        .fetch_one(conn)
+        .await?)
+    }
+
+    pub async fn unlock_hash(&self, conn: &mut PgConnection, hash: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            -- sptesting:unlock_hash
+            SELECT pg_advisory_unlock($1)
+            "#,
+        )
+        .bind(hash_lock_key(hash))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Shared lock of a hash: waits for a build or removal in progress to finish without
+    /// blocking other users of the same hash; released when the connection is closed.
+    pub async fn lock_hash_shared(&self, conn: &mut PgConnection, hash: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            -- sptesting:lock_hash_shared
+            SELECT pg_advisory_lock_shared($1)
+            "#,
+        )
+        .bind(hash_lock_key(hash))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Takes the cleanup lock (one at a time on the server) on `conn`; it is released by
+    /// [`Server::unlock_housekeeping`] or when the connection is closed.
+    pub async fn lock_housekeeping(&self, conn: &mut PgConnection) -> Result<()> {
+        sqlx::query(
+            r#"
+            -- sptesting:lock_housekeeping
+            SELECT pg_advisory_lock($1)
+            "#,
+        )
+        .bind(lock_key("sptesting housekeeping"))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn unlock_housekeeping(&self, conn: &mut PgConnection) -> Result<()> {
+        sqlx::query(
+            r#"
+            -- sptesting:unlock_housekeeping
+            SELECT pg_advisory_unlock($1)
+            "#,
+        )
+        .bind(lock_key("sptesting housekeeping"))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Creates the reader role (NOLOGIN, no password) if it does not exist, and removes the
+    /// login privilege from a role created by an earlier version (concurrent creation is
+    /// tolerated).
+    pub async fn ensure_reader_role(&self, conn: &mut PgConnection) -> Result<()> {
+        sqlx::raw_sql(&format!(
+            r#"
+            -- sptesting:ensure_reader_role
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role}) THEN
+                    CREATE ROLE {ident} NOLOGIN
+                        NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
+                ELSIF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role} AND rolcanlogin) THEN
+                    ALTER ROLE {ident} NOLOGIN PASSWORD NULL;
+                END IF;
+            EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+            END
+            $$
+            "#,
+            role = quote_literal(READER_ROLE),
+            ident = quote_ident(READER_ROLE),
+        ))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Privileges of a read copy: the reader role can read and nothing else (no writes, no
+    /// sequences, no temporary tables).
+    pub async fn grant_read_only(&self, database: &str) -> Result<()> {
+        let mut conn = self.connect(database).await?;
+        let reader = quote_ident(READER_ROLE);
+        sqlx::raw_sql(&format!(
+            r#"
+            -- sptesting:grant_read_only
+            REVOKE ALL ON DATABASE {db} FROM PUBLIC;
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+            GRANT USAGE ON SCHEMA public TO {reader};
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO {reader};
+            "#,
+            db = quote_ident(database),
+        ))
+        .execute(&mut conn)
+        .await?;
+        conn.close().await?;
+        Ok(())
+    }
+}
+
+/// Copy strategy of `CREATE DATABASE … TEMPLATE`. FILE_COPY is faster than WAL_LOG for the
+/// small template databases that tests build.
+const COPY_STRATEGY: &str = "FILE_COPY";
+
+/// Kind and suffix of a database from its name (without the `scn_` prefix).
+fn parse_name(rest: &str) -> (DatabaseKind, &str) {
+    if rest == "meta" {
+        return (DatabaseKind::Meta, "");
+    }
+    let Some((kind, suffix)) = rest.split_once('_') else {
+        return (DatabaseKind::Unknown, "");
+    };
+    let is_hash =
+        suffix.len() == HASH_LENGTH && suffix.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let kind = match kind {
+        "t" if is_hash => DatabaseKind::Template,
+        "r" if is_hash => DatabaseKind::Read,
+        "b" if is_hash => DatabaseKind::Building,
+        "p" if is_hash => DatabaseKind::PendingRead,
+        "m" if suffix.split('_').count() == 3
+            && suffix.split('_').all(|part| part.parse::<u64>().is_ok()) =>
+        {
+            DatabaseKind::Mutable
+        }
+        _ => return (DatabaseKind::Unknown, ""),
+    };
+    (kind, suffix)
+}
+
+/// A `mut` copy is abandoned when its timestamp (`<seconds>_<pid>_<n>`) is old.
+pub fn is_abandoned(suffix: &str) -> bool {
+    let Some(created) = suffix
+        .split('_')
+        .next()
+        .and_then(|seconds| seconds.parse::<u64>().ok())
+    else {
+        return true;
+    };
+    now_seconds().saturating_sub(created) > ABANDONED_COPY_SECONDS
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn hash_lock_key(hash: &str) -> i64 {
+    lock_key(&format!("sptesting hash {}", short(hash)))
+}
+
+fn lock_key(label: &str) -> i64 {
+    let digest = Sha256::digest(label.as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+/// SQLSTATE `3D000` (`invalid_catalog_name`): the database does not exist.
+fn is_missing_database(error: &sqlx::Error) -> bool {
+    has_code(error, &["3D000"])
+}
+
+/// Object created at the same time by another process: `42P04` (`duplicate_database`),
+/// `42P07` (`duplicate_table`) or `23505` (`unique_violation` on a catalog).
+pub fn is_duplicate(error: &sqlx::Error) -> bool {
+    has_code(error, &["42P04", "42P07", "23505"])
+}
+
+fn has_code(error: &sqlx::Error, codes: &[&str]) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .is_some_and(|code| codes.contains(&code.as_ref()))
+}
+
+/// Hash as carried by database names.
+pub fn short(hash: &str) -> &str {
+    &hash[..HASH_LENGTH.min(hash.len())]
+}
+
+/// SQL literal (`'…'`).
+pub fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_parsed_by_kind() {
+        let hash = "0123456789abcdef0123";
+        assert_eq!(
+            parse_name(&format!("t_{hash}")),
+            (DatabaseKind::Template, hash)
+        );
+        assert_eq!(parse_name(&format!("r_{hash}")), (DatabaseKind::Read, hash));
+        assert_eq!(
+            parse_name(&format!("b_{hash}")),
+            (DatabaseKind::Building, hash)
+        );
+        assert_eq!(
+            parse_name(&format!("p_{hash}")),
+            (DatabaseKind::PendingRead, hash)
+        );
+        assert_eq!(
+            parse_name("m_1000_42_3"),
+            (DatabaseKind::Mutable, "1000_42_3")
+        );
+        assert_eq!(parse_name("meta"), (DatabaseKind::Meta, ""));
+        // Unrecognized `scn_*` names: extra prefix, benchmark copies, foreign names.
+        assert_eq!(
+            parse_name(&format!("5e4a6974_t_{hash}")).0,
+            DatabaseKind::Unknown
+        );
+        assert_eq!(parse_name("5e4a6974_meta").0, DatabaseKind::Unknown);
+        assert_eq!(
+            parse_name(&format!("t_{hash}_bench_0")).0,
+            DatabaseKind::Unknown
+        );
+        assert_eq!(parse_name("m_x_1_2").0, DatabaseKind::Unknown);
+        assert_eq!(parse_name("other").0, DatabaseKind::Unknown);
+    }
+}

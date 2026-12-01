@@ -1,0 +1,37 @@
+[package]
+name = "sptesting"
+description = "Rust tests against a real Postgres database, on data scenarios written in Jsonnet and cached as Postgres templates."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { workspace = true, features = ["serde"] }
+futures = "0.3.32"
+# jrsonnet 0.5.0-pre98 depends on serde-saphyr, whose requirement on thiserror is incompatible
+# with the thiserror 2 used here: stay on pre97 and pin its sub-crates, otherwise cargo mixes
+# them with pre98 releases.
+jrsonnet-evaluator = "=0.5.0-pre97"
+jrsonnet-interner = "=0.5.0-pre97"
+jrsonnet-macros = "=0.5.0-pre97"
+jrsonnet-parser = "=0.5.0-pre97"
+jrsonnet-stdlib = "=0.5.0-pre97"
+jrsonnet-types = "=0.5.0-pre97"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = "0.10.9"
+sptesting_macros = { workspace = true }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json"] }
+strsim = "0.11.1"
+thiserror = "2.0.17"
+tokio = { version = "1.47.1", features = ["full"] }
+toml = "0.8.23"
+tracing = "0.1.41"
+uuid = { version = "1.18.1", features = ["serde", "v5"] }
+
+[lints]
+workspace = true
