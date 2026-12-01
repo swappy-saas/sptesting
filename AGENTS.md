@@ -71,8 +71,8 @@ first.
    publishing does not depend on one person:
 
    ```sh
-   cargo owner --add github:swappy-saas:crates -p sptesting
-   cargo owner --add github:swappy-saas:crates -p sptesting_macros
+   cargo owner --add github:swappy-saas:crates sptesting
+   cargo owner --add github:swappy-saas:crates sptesting_macros
    ```
 
    The `swappy-saas` organization must have authorized the crates.io application on GitHub, and
