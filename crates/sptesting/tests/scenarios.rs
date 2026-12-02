@@ -164,3 +164,39 @@ async fn today_defaults_to_the_real_clock(ctx: ScenarioContext) -> TestResult {
     assert!(skew < 5, "now() is {skew}s away from the real clock");
     Ok(())
 }
+
+#[scenario("library")]
+async fn default_flavor_is_current_thread(_ctx: ScenarioContext) -> TestResult {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+    Ok(())
+}
+
+#[scenario("library", flavor = "multi_thread")]
+async fn multi_thread_flavor_allows_block_in_place(ctx: ScenarioContext) -> TestResult {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
+    let doubled = tokio::task::block_in_place(|| ctx.id::<i32>("@libraries.central") * 2);
+    assert_eq!(doubled, ctx.id::<i32>("@libraries.central") * 2);
+    Ok(())
+}
+
+#[scenario(
+    "library",
+    mut,
+    today = "2026-03-01",
+    flavor = "multi_thread",
+    worker_threads = 2
+)]
+async fn worker_threads_is_forwarded_to_the_runtime(ctx: ScenarioContext) -> TestResult {
+    assert_eq!(tokio::runtime::Handle::current().metrics().num_workers(), 2);
+    assert_eq!(
+        ctx.today(),
+        NaiveDate::from_ymd_opt(2026, 3, 1).ok_or("invalid date")?
+    );
+    Ok(())
+}
