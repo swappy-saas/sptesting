@@ -11,7 +11,7 @@ use futures::FutureExt;
 use futures::future::join_all;
 use sptesting::__private::touch_templates;
 use sptesting::{Access, NodeStatus, SCHEMA_LABEL, ScenarioContext, ScenarioError};
-use sqlx::Connection;
+use sqlx::{AssertSqlSafe, Connection};
 
 use common::{BoxResult, TempProject, age_usage, connect_admin, exists, unique_tag};
 
@@ -36,7 +36,7 @@ fn tree() -> BoxResult<TempProject> {
 }
 
 async fn count(pool: &sqlx::PgPool, table: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
         .fetch_one(pool)
         .await
 }
@@ -257,7 +257,7 @@ async fn concurrent_housekeeping_tolerates_an_already_dropped_copy() -> TestResu
     let mut admin = connect_admin().await?;
     for attempt in 0..5 {
         let abandoned = format!("sptesting_m_1000_{}_{attempt}", std::process::id());
-        sqlx::raw_sql(&format!("CREATE DATABASE \"{abandoned}\""))
+        sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE \"{abandoned}\"")))
             .execute(&mut admin)
             .await?;
         let (left, right) = tokio::join!(first.remove_unused(), second.remove_unused());
@@ -459,7 +459,10 @@ async fn read_only_role_can_only_select() -> TestResult {
         "CREATE TABLE scratch (id integer)".to_owned(),
     ];
     for statement in forbidden {
-        let Err(error) = sqlx::query(&statement).execute(scenario.db()).await else {
+        let Err(error) = sqlx::query(AssertSqlSafe(statement.clone()))
+            .execute(scenario.db())
+            .await
+        else {
             panic!("`{statement}` must be rejected for the read-only role");
         };
         assert!(
@@ -570,13 +573,13 @@ async fn copy_time() -> TestResult {
         for run in 0..runs {
             let name = format!("{template}_bench_{run}");
             let started = Instant::now();
-            sqlx::raw_sql(&format!(
+            sqlx::raw_sql(AssertSqlSafe(format!(
                 "CREATE DATABASE \"{name}\" TEMPLATE \"{template}\" STRATEGY {strategy}"
-            ))
+            )))
             .execute(&mut admin)
             .await?;
             total += started.elapsed().as_secs_f64();
-            sqlx::raw_sql(&format!("DROP DATABASE \"{name}\""))
+            sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE \"{name}\"")))
                 .execute(&mut admin)
                 .await?;
         }

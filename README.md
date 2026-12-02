@@ -33,13 +33,14 @@ data). sptesting addresses both:
 
 ## Installation
 
-The crates are not on crates.io yet; depend on the git repository:
-
 ```toml
 [dev-dependencies]
-sptesting = { git = "https://github.com/swappy-saas/sptesting" }
-sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] }
+sptesting = "0.2"
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
+
+`sptesting` 0.2.x requires sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`); sptesting 0.1.x
+requires sqlx 0.8.
 
 ## Quick start
 
