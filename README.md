@@ -110,10 +110,20 @@ sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] }
 #[scenario("library/arrival")]                       // read-only, real date
 #[scenario("library/arrival", today = "2026-03-01")] // frozen date
 #[scenario("library", mut)]                          // writable copy
+#[scenario("library", flavor = "multi_thread")]      // multi-thread tokio runtime
+#[scenario("library", flavor = "multi_thread", worker_threads = 2)]
 ```
 
 The attribute turns an `async fn(ctx: ScenarioContext)` into a `#[tokio::test]`. Other
 attributes (`#[should_panic]`, `#[ignore]`…) are kept.
+
+By default the test runs on tokio's `current_thread` runtime. Code under test that needs the
+multi-thread runtime (for instance a call to `tokio::task::block_in_place`) takes
+`flavor = "multi_thread"`; `worker_threads = N` (a positive integer) sets the number of worker
+threads and is only valid with `flavor = "multi_thread"`. Both are forwarded to
+`#[tokio::test]`. The macro fails to compile on an unknown argument, an argument given twice,
+a `flavor` other than `"current_thread"` / `"multi_thread"`, a `worker_threads` that is not a
+positive integer, or a `worker_threads` without `flavor = "multi_thread"`.
 
 The test returns either `()` or `Result<(), E>` where `E: Debug`. An `Err` fails the test with
 the `Debug` rendering of the error, so the body can use `?`.
