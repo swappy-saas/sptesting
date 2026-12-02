@@ -7,7 +7,10 @@ use proc_macro2::Span;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Error, FnArg, Ident, ItemFn, LitInt, LitStr, Token, parse_macro_input};
+use syn::{
+    Data, DeriveInput, Error, Fields, FnArg, Ident, ItemFn, LitInt, LitStr, Pat, PatType, Token,
+    parse_macro_input,
+};
 
 /// Tokio runtime flavor of the generated test.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,12 +141,20 @@ impl Parse for ScenarioArgs {
 /// other than `"current_thread"` / `"multi_thread"`, a `worker_threads` that is not a positive
 /// integer, and a `worker_threads` without `flavor = "multi_thread"`.
 ///
+/// The test takes `ctx: ScenarioContext`, optionally followed by a second argument of any type
+/// implementing `ScenarioRefs` (see the `ScenarioRefs` derive): it is loaded once the database
+/// is ready and passed to the test. The macro rejects at compile time a second argument that is
+/// not a plain identifier, and more than two arguments.
+///
 /// ```ignore
 /// #[scenario("library/arrival", today = "2026-03-01")]
 /// async fn reads(ctx: ScenarioContext) -> Result<(), sqlx::Error> { … }
 ///
 /// #[scenario("library", mut)]
 /// async fn writes(ctx: ScenarioContext) { … }
+///
+/// #[scenario("library")]
+/// async fn with_ids(ctx: ScenarioContext, ids: Ids) { … }
 ///
 /// #[scenario("library", flavor = "multi_thread", worker_threads = 2)]
 /// async fn blocks_in_place(ctx: ScenarioContext) { … }
@@ -172,12 +183,34 @@ fn expand(args: ScenarioArgs, function: ItemFn) -> syn::Result<proc_macro2::Toke
             "a #[scenario] test cannot be generic",
         ));
     }
-    let argument = match signature.inputs.iter().collect::<Vec<_>>().as_slice() {
-        [FnArg::Typed(argument)] => (*argument).clone(),
+    let mut arguments = Vec::new();
+    for input in &signature.inputs {
+        match input {
+            FnArg::Typed(argument) => arguments.push(argument.clone()),
+            FnArg::Receiver(receiver) => {
+                return Err(Error::new(
+                    receiver.span(),
+                    "a #[scenario] test cannot take `self`",
+                ));
+            }
+        }
+    }
+    let (argument, refs) = match arguments.as_slice() {
+        [context] => (context.clone(), None),
+        [context, refs] => {
+            if !matches!(&*refs.pat, Pat::Ident(ident) if ident.subpat.is_none() && ident.by_ref.is_none())
+            {
+                return Err(Error::new(
+                    refs.pat.span(),
+                    "the second argument of a #[scenario] test must be a plain identifier: `ids: Ids`",
+                ));
+            }
+            (context.clone(), Some(refs.clone()))
+        }
         _ => {
             return Err(Error::new(
                 signature.inputs.span(),
-                "a #[scenario] test takes exactly one argument: `ctx: ScenarioContext`",
+                "a #[scenario] test takes `ctx: ScenarioContext`, optionally followed by one `ScenarioRefs` argument (`ids: Ids`)",
             ));
         }
     };
@@ -208,21 +241,120 @@ fn expand(args: ScenarioArgs, function: ItemFn) -> syn::Result<proc_macro2::Toke
         }
     };
 
+    let spec = quote! {
+        ::sptesting::__private::TestSpec {
+            manifest_dir: ::core::env!("CARGO_MANIFEST_DIR"),
+            scenario: #scenario,
+            today: #today,
+            access: #access,
+        }
+    };
+    let (parameters, run) = match &refs {
+        None => (
+            quote!(#pattern: #ty),
+            quote!(::sptesting::__private::run_test(#spec, #inner)),
+        ),
+        Some(PatType {
+            pat, ty: refs_ty, ..
+        }) => (
+            quote!(#pattern: #ty, #pat: #refs_ty),
+            quote!(::sptesting::__private::run_test_with_refs(#spec, #inner)),
+        ),
+    };
+
     Ok(quote! {
         #(#attributes)*
         #[::sptesting::__private::tokio::test(#runtime crate = "::sptesting::__private::tokio")]
         #visibility async fn #name() {
-            async fn #inner(#pattern: #ty) #output #body
-            ::sptesting::__private::run_test(
-                ::sptesting::__private::TestSpec {
-                    manifest_dir: ::core::env!("CARGO_MANIFEST_DIR"),
-                    scenario: #scenario,
-                    today: #today,
-                    access: #access,
-                },
-                #inner,
-            )
-            .await
+            async fn #inner(#parameters) #output #body
+            #run.await
+        }
+    })
+}
+
+/// Implements `sptesting::ScenarioRefs` for a struct with named fields, each carrying
+/// `#[scenario_ref("@table.key")]`: the ids of the scenario rows a `#[scenario]` test needs,
+/// loaded in one go and passed as its second argument.
+///
+/// A field has the type of the id column of its row (`i16`, `i32`, `i64`, `Uuid`, `String`: any
+/// `sptesting::FromId`). A reference that does not exist, or whose id does not convert to the
+/// type of the field, fails the test with a message naming the field and the reference.
+///
+/// ```ignore
+/// #[derive(ScenarioRefs)]
+/// struct Ids {
+///     #[scenario_ref("@members.alice")]
+///     alice: i32,
+///     #[scenario_ref("@roles.borrower")]
+///     borrower: Uuid,
+/// }
+///
+/// #[scenario("library", mut)]
+/// async fn t(ctx: ScenarioContext, ids: Ids) { … }
+/// ```
+///
+/// The macro rejects at compile time anything but a struct with named fields, a field without
+/// `#[scenario_ref("…")]`, and a field with it twice.
+#[proc_macro_derive(ScenarioRefs, attributes(scenario_ref))]
+pub fn derive_scenario_refs(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_refs(&input) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+fn expand_refs(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let Data::Struct(data) = &input.data else {
+        return Err(Error::new(
+            input.ident.span(),
+            "ScenarioRefs can only be derived for a struct",
+        ));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(Error::new(
+            input.ident.span(),
+            "ScenarioRefs requires a struct with named fields",
+        ));
+    };
+    let name = &input.ident;
+    let mut initializers = Vec::new();
+    for field in &fields.named {
+        let Some(field_name) = &field.ident else {
+            return Err(Error::new(field.span(), "unnamed field"));
+        };
+        let mut references = field
+            .attrs
+            .iter()
+            .filter(|attribute| attribute.path().is_ident("scenario_ref"));
+        let Some(attribute) = references.next() else {
+            return Err(Error::new(
+                field.span(),
+                "missing `#[scenario_ref(\"@table.key\")]` on this field",
+            ));
+        };
+        if let Some(duplicate) = references.next() {
+            return Err(Error::new(
+                duplicate.span(),
+                "`scenario_ref` is given twice on this field",
+            ));
+        }
+        let reference: LitStr = attribute.parse_args()?;
+        let label = format!("{name}::{field_name}");
+        initializers.push(quote! {
+            #field_name: ::sptesting::__private::load_ref(ctx, #label, #reference)?
+        });
+    }
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_generics ::sptesting::ScenarioRefs for #name #type_generics #where_clause {
+            fn load(
+                ctx: &::sptesting::ScenarioContext,
+            ) -> ::core::result::Result<Self, ::sptesting::ScenarioError> {
+                ::core::result::Result::Ok(Self {
+                    #(#initializers,)*
+                })
+            }
         }
     })
 }

@@ -268,6 +268,20 @@ pub enum ScenarioError {
     },
     #[error("invalid reference `{reference}`: expected `@table.key`")]
     InvalidReferenceSyntax { reference: String },
+    #[error("unknown reference `{reference}`: expected `@table.key` naming a row of the scenario")]
+    UnknownReference { reference: String },
+    #[error("`{reference}` has id {id} which does not convert to {target}")]
+    UnconvertibleReference {
+        reference: String,
+        id: String,
+        target: &'static str,
+    },
+    #[error("field `{field}`: {source}")]
+    ScenarioRefField {
+        field: String,
+        #[source]
+        source: Box<ScenarioError>,
+    },
 }
 
 pub type Result<T, E = ScenarioError> = std::result::Result<T, E>;

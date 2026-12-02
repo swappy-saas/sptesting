@@ -134,6 +134,7 @@ the `Debug` rendering of the error, so the body can use `?`.
 | --- | --- |
 | `ctx.db()` | the `sqlx::PgPool` connected to the test database |
 | `ctx.id::<T>("@table.key")` | the id of a scenario row, as `i16`, `i32`, `i64`, `Uuid` or `String`; panics on an unknown reference |
+| `ctx.try_id::<T>("@table.key")` | same as `ctx.id`, as a `Result` |
 | `ctx.today()` | the date given by `today = "…"`, otherwise the real date (UTC) |
 | `ctx.now()` | noon UTC on `today` when it is given, otherwise the real time |
 | `ctx.database()` | the name of the test database |
@@ -141,6 +142,35 @@ the `Debug` rendering of the error, so the body can use `?`.
 
 sptesting does not impose a clock abstraction: build your own from `ctx.today()` /
 `ctx.now()` and inject it into the code under test.
+
+### Loading row ids with `ScenarioRefs`
+
+A test that needs several ids can declare them once in a struct. `#[derive(ScenarioRefs)]`
+resolves each `#[scenario_ref("@table.key")]` field like `ctx.id` does (the field has the type of
+the id column: `i16`, `i32`, `i64`, `Uuid` or `String`), and `#[scenario]` passes the struct as
+an optional second argument of the test:
+
+```rust
+use sptesting::{ScenarioContext, ScenarioRefs, scenario};
+
+#[derive(ScenarioRefs)]
+struct Ids {
+    #[scenario_ref("@authors.ursula")]
+    ursula: i32,
+    #[scenario_ref("@books.earthsea")]
+    earthsea: i32,
+}
+
+#[scenario("shelf", mut)]
+async fn renames_a_book(ctx: ScenarioContext, ids: Ids) { /* ids.ursula, ids.earthsea */ }
+```
+
+The ids are loaded once the database is ready. An unknown reference, or an id that does not
+convert to the type of the field, fails the test with a message naming the struct, the field and
+the reference. `ScenarioRefs::load(&ctx)` returns the same error as a `Result`, and
+`ctx.try_id::<T>("@table.key")` is the fallible `ctx.id`. The macros fail to compile on a
+`#[scenario]` test with more than two arguments or a second argument that is not a plain
+identifier, and on a derive whose field lacks `#[scenario_ref("…")]`.
 
 ## Scenario format
 
