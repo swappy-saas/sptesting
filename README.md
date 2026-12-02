@@ -155,14 +155,14 @@ use sptesting::{ScenarioContext, ScenarioRefs, scenario};
 
 #[derive(ScenarioRefs)]
 struct Ids {
-    #[scenario_ref("@clients.clinique")]
-    client: i32,
-    #[scenario_ref("@professions.ide")]
-    profession: i32,
+    #[scenario_ref("@authors.ursula")]
+    ursula: i32,
+    #[scenario_ref("@books.earthsea")]
+    earthsea: i32,
 }
 
-#[scenario("base/cycles", mut)]
-async fn creates_a_cycle(ctx: ScenarioContext, ids: Ids) { /* ids.client, ids.profession */ }
+#[scenario("shelf", mut)]
+async fn renames_a_book(ctx: ScenarioContext, ids: Ids) { /* ids.ursula, ids.earthsea */ }
 ```
 
 The ids are loaded once the database is ready. An unknown reference, or an id that does not
