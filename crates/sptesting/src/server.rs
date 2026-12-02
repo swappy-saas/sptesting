@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{ConnectOptions, Connection, PgConnection, Row};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row};
 
 use crate::error::Result;
 use crate::schema::quote_ident;
@@ -204,18 +204,18 @@ impl Server {
         template: &str,
         comment: &str,
     ) -> Result<()> {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {} TEMPLATE {} STRATEGY {COPY_STRATEGY}",
             quote_ident(name),
             quote_ident(template)
-        ))
+        )))
         .execute(&mut *conn)
         .await?;
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "COMMENT ON DATABASE {} IS {}",
             quote_ident(name),
             quote_literal(comment)
-        ))
+        )))
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -231,9 +231,12 @@ impl Server {
         if self.exists(conn, name).await? {
             return Ok(());
         }
-        match sqlx::raw_sql(&format!("CREATE DATABASE {}", quote_ident(name)))
-            .execute(&mut *conn)
-            .await
+        match sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE DATABASE {}",
+            quote_ident(name)
+        )))
+        .execute(&mut *conn)
+        .await
         {
             Ok(_) => Ok(()),
             Err(error) if is_duplicate(&error) => Ok(()),
@@ -262,10 +265,10 @@ impl Server {
             Some(true) => {
                 // Two separate statements: DROP DATABASE refuses the implicit transaction block
                 // of a multi-statement query.
-                let unmarked = sqlx::raw_sql(&format!(
+                let unmarked = sqlx::raw_sql(AssertSqlSafe(format!(
                     "ALTER DATABASE {} IS_TEMPLATE false",
                     quote_ident(name)
-                ))
+                )))
                 .execute(&mut *conn)
                 .await;
                 match unmarked {
@@ -276,10 +279,10 @@ impl Server {
             }
             Some(false) => {}
         }
-        let dropped = sqlx::raw_sql(&format!(
+        let dropped = sqlx::raw_sql(AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             quote_ident(name)
-        ))
+        )))
         .execute(&mut *conn)
         .await;
         match dropped {
@@ -295,21 +298,21 @@ impl Server {
         from: &str,
         to: &str,
     ) -> Result<()> {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "ALTER DATABASE {} RENAME TO {}",
             quote_ident(from),
             quote_ident(to)
-        ))
+        )))
         .execute(conn)
         .await?;
         Ok(())
     }
 
     pub async fn mark_template(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "ALTER DATABASE {} IS_TEMPLATE true",
             quote_ident(name)
-        ))
+        )))
         .execute(conn)
         .await?;
         Ok(())
@@ -404,7 +407,7 @@ impl Server {
     /// login privilege from a role created by an earlier version (concurrent creation is
     /// tolerated).
     pub async fn ensure_reader_role(&self, conn: &mut PgConnection) -> Result<()> {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             r#"
             -- sptesting:ensure_reader_role
             DO $$
@@ -421,7 +424,7 @@ impl Server {
             "#,
             role = quote_literal(READER_ROLE),
             ident = quote_ident(READER_ROLE),
-        ))
+        )))
         .execute(conn)
         .await?;
         Ok(())
@@ -432,7 +435,7 @@ impl Server {
     pub async fn grant_read_only(&self, database: &str) -> Result<()> {
         let mut conn = self.connect(database).await?;
         let reader = quote_ident(READER_ROLE);
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             r#"
             -- sptesting:grant_read_only
             REVOKE ALL ON DATABASE {db} FROM PUBLIC;
@@ -441,7 +444,7 @@ impl Server {
             GRANT SELECT ON ALL TABLES IN SCHEMA public TO {reader};
             "#,
             db = quote_ident(database),
-        ))
+        )))
         .execute(&mut conn)
         .await?;
         conn.close().await?;

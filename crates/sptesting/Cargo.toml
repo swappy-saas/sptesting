@@ -25,7 +25,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
 sptesting_macros = { workspace = true }
-sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json"] }
 strsim = "0.11.1"
 thiserror = "2.0.17"
 tokio = { version = "1.47.1", features = ["full"] }

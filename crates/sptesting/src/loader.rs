@@ -5,7 +5,7 @@ use std::path::Path;
 
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
-use sqlx::{Connection, PgConnection, Postgres, Row as _};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Row as _};
 
 use crate::config::read_file;
 use crate::dataset::Row;
@@ -25,7 +25,7 @@ pub async fn apply_schema(conn: &mut PgConnection, path: &Path) -> Result<()> {
         .filter(|line| !line.starts_with('\\'))
         .collect::<Vec<_>>()
         .join("\n");
-    sqlx::raw_sql(&sql)
+    sqlx::raw_sql(AssertSqlSafe(sql))
         .execute(conn)
         .await
         .map_err(|source| ScenarioError::SchemaApply {
@@ -247,9 +247,11 @@ async fn set_replica(conn: &mut PgConnection, replica: bool, enabled: bool) -> R
         return Ok(());
     }
     let role = if enabled { "replica" } else { "origin" };
-    sqlx::raw_sql(&format!("SET LOCAL session_replication_role = {role}"))
-        .execute(conn)
-        .await?;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET LOCAL session_replication_role = {role}"
+    )))
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -282,7 +284,9 @@ async fn set_columns(
         quote_ident(&table.name),
         assignments.join(", ")
     );
-    bind_all(sqlx::query(&sql), &values).execute(conn).await?;
+    bind_all(sqlx::query(AssertSqlSafe(sql)), &values)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -319,10 +323,10 @@ async fn insert_rows(conn: &mut PgConnection, table: &Table, rows: &[&Row]) -> R
     for (columns, rows) in groups {
         if columns.is_empty() {
             for _ in &rows {
-                sqlx::raw_sql(&format!(
+                sqlx::raw_sql(AssertSqlSafe(format!(
                     "INSERT INTO {} DEFAULT VALUES",
                     quote_ident(&table.name)
-                ))
+                )))
                 .execute(&mut *conn)
                 .await?;
             }
@@ -351,7 +355,7 @@ async fn insert_rows(conn: &mut PgConnection, table: &Table, rows: &[&Row]) -> R
                 quote_ident(&table.name),
                 tuples.join(", ")
             );
-            bind_all(sqlx::query(&sql), &values)
+            bind_all(sqlx::query(AssertSqlSafe(sql)), &values)
                 .execute(&mut *conn)
                 .await?;
         }
@@ -413,7 +417,9 @@ async fn update_row(
         quote_ident(&table.name),
         assignments.join(", ")
     );
-    bind_all(sqlx::query(&sql), &values).execute(conn).await?;
+    bind_all(sqlx::query(AssertSqlSafe(sql)), &values)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -421,7 +427,9 @@ async fn delete_row(conn: &mut PgConnection, table: &Table, row: &Row) -> Result
     let mut values = Vec::new();
     let condition = identity_condition(table, row, &mut values);
     let sql = format!("DELETE FROM {} WHERE {condition}", quote_ident(&table.name));
-    bind_all(sqlx::query(&sql), &values).execute(conn).await?;
+    bind_all(sqlx::query(AssertSqlSafe(sql)), &values)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -465,7 +473,9 @@ async fn check_replica_foreign_keys(
         }
     }
     for (table, constraint, sql) in checks {
-        let row = sqlx::query(&sql).fetch_one(&mut *conn).await?;
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .fetch_one(&mut *conn)
+            .await?;
         let count: i64 = row.try_get("violations")?;
         if count > 0 {
             return Err(ScenarioError::ForeignKeyViolation {
@@ -515,7 +525,9 @@ async fn reset_sequences(conn: &mut PgConnection) -> Result<()> {
         ));
     }
     if !statements.is_empty() {
-        sqlx::raw_sql(&statements.join(";\n")).execute(conn).await?;
+        sqlx::raw_sql(AssertSqlSafe(statements.join(";\n")))
+            .execute(conn)
+            .await?;
     }
     Ok(())
 }
