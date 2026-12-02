@@ -13,6 +13,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::dataset::{Dataset, IdValue};
+use crate::error::ScenarioError;
 use crate::project::Project;
 
 /// Access of a test to its database.
@@ -80,6 +81,34 @@ impl FromId for String {
     }
 }
 
+/// Set of scenario row ids loaded in one go and handed to a `#[scenario]` test as its second
+/// argument.
+///
+/// Implement it with `#[derive(ScenarioRefs)]`: each field carries the reference of a row of
+/// the scenario in `#[scenario_ref("@table.key")]` and has the type of the column of that row
+/// (any [`FromId`] type).
+///
+/// ```ignore
+/// #[derive(ScenarioRefs)]
+/// struct Ids {
+///     #[scenario_ref("@members.alice")]
+///     alice: i32,
+///     #[scenario_ref("@roles.borrower")]
+///     borrower: Uuid,
+/// }
+///
+/// #[scenario("library")]
+/// async fn t(ctx: ScenarioContext, ids: Ids) { /* ids.alice, ids.borrower */ }
+/// ```
+///
+/// The ids are loaded once the database is ready, before the test body runs. An unknown
+/// reference, or an id that does not convert to the type of the field, fails the test with a
+/// message naming the struct, the field and the reference.
+pub trait ScenarioRefs: Sized {
+    /// Resolves every field against the scenario of `ctx`.
+    fn load(ctx: &ScenarioContext) -> Result<Self, ScenarioError>;
+}
+
 /// Value returned by the body of a test: `()` or `Result<(), E>` with `E: Debug`.
 ///
 /// An `Err` fails the test like a panic would, with the `Debug` rendering of the error.
@@ -124,21 +153,28 @@ impl ScenarioContext {
 
     /// Id of the row `@table.key`, in the type of the column (`i32`, `i64`, `Uuid`…).
     ///
-    /// Panics if the reference is unknown or does not convert: that is a bug in the test.
+    /// Panics if the reference is unknown or does not convert: that is a bug in the test. See
+    /// [`ScenarioContext::try_id`] for the fallible variant.
     pub fn id<T: FromId>(&self, reference: &str) -> T {
-        let Some(id) = self.dataset.id(reference) else {
-            panic!(
-                "unknown reference `{reference}`: expected `@table.key` naming a row of the scenario"
-            );
-        };
-        match T::from_id(id) {
-            Some(value) => value,
-            None => panic!(
-                "`{reference}` has id {} which does not convert to {}",
-                id.to_sql_text(),
-                type_name::<T>()
-            ),
+        match self.try_id(reference) {
+            Ok(value) => value,
+            Err(error) => panic!("{error}"),
         }
+    }
+
+    /// Id of the row `@table.key`, in the type of the column; an error if the reference is
+    /// unknown or does not convert.
+    pub fn try_id<T: FromId>(&self, reference: &str) -> Result<T, ScenarioError> {
+        let Some(id) = self.dataset.id(reference) else {
+            return Err(ScenarioError::UnknownReference {
+                reference: reference.to_owned(),
+            });
+        };
+        T::from_id(id).ok_or_else(|| ScenarioError::UnconvertibleReference {
+            reference: reference.to_owned(),
+            id: id.to_sql_text(),
+            target: type_name::<T>(),
+        })
     }
 
     /// Current date of the test: the one of `today = "…"`, otherwise the real date (UTC).

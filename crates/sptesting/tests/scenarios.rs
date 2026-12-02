@@ -2,7 +2,7 @@
 
 use chrono::{NaiveDate, NaiveTime, Utc};
 use serde_json::json;
-use sptesting::{ScenarioContext, scenario};
+use sptesting::{ScenarioContext, ScenarioRefs, scenario};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -200,3 +200,74 @@ async fn worker_threads_is_forwarded_to_the_runtime(ctx: ScenarioContext) -> Tes
     );
     Ok(())
 }
+
+#[derive(ScenarioRefs)]
+struct LibraryIds {
+    #[scenario_ref("@members.alice")]
+    alice: i32,
+    #[scenario_ref("@roles.borrower")]
+    borrower: Uuid,
+    #[scenario_ref("@libraries.central")]
+    central_text: String,
+}
+
+#[scenario("library", mut)]
+async fn refs_are_passed_as_second_argument(ctx: ScenarioContext, ids: LibraryIds) -> TestResult {
+    assert_eq!(ids.alice, ctx.id::<i32>("@members.alice"));
+    assert_eq!(ids.borrower, ctx.id::<Uuid>("@roles.borrower"));
+    assert_eq!(
+        ids.central_text,
+        ctx.id::<i32>("@libraries.central").to_string()
+    );
+    let first_name: String = sqlx::query_scalar("SELECT first_name FROM members WHERE id = $1")
+        .bind(ids.alice)
+        .fetch_one(ctx.db())
+        .await?;
+    assert_eq!(first_name, "Alice");
+    Ok(())
+}
+
+#[scenario("library")]
+async fn refs_accept_a_mutable_binding(ctx: ScenarioContext, mut ids: LibraryIds) {
+    ids.alice += 0;
+    assert_eq!(ids.alice, ctx.id::<i32>("@members.alice"));
+}
+
+#[derive(ScenarioRefs)]
+struct UnknownRow {
+    #[scenario_ref("@members.nobody")]
+    _nobody: i32,
+}
+
+#[derive(ScenarioRefs)]
+struct WrongType {
+    #[scenario_ref("@members.alice")]
+    _alice: Uuid,
+}
+
+#[scenario("library")]
+async fn unknown_ref_error_names_the_field_and_the_reference(ctx: ScenarioContext) -> TestResult {
+    let message = UnknownRow::load(&ctx)
+        .err()
+        .ok_or("expected an error")?
+        .to_string();
+    assert!(message.contains("UnknownRow::_nobody"), "{message}");
+    assert!(message.contains("`@members.nobody`"), "{message}");
+    Ok(())
+}
+
+#[scenario("library")]
+async fn unconvertible_ref_error_names_the_field_and_the_type(ctx: ScenarioContext) -> TestResult {
+    let message = WrongType::load(&ctx)
+        .err()
+        .ok_or("expected an error")?
+        .to_string();
+    assert!(message.contains("WrongType::_alice"), "{message}");
+    assert!(message.contains("`@members.alice`"), "{message}");
+    assert!(message.contains("Uuid"), "{message}");
+    Ok(())
+}
+
+#[scenario("library")]
+#[should_panic(expected = "UnknownRow::_nobody")]
+async fn unknown_ref_as_second_argument_fails_the_test(_ctx: ScenarioContext, _ids: UnknownRow) {}
