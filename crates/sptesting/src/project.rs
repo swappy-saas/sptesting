@@ -24,7 +24,8 @@ use crate::loader::{apply_diff, apply_schema};
 use crate::relations::Relations;
 use crate::schema::{Schema, introspect};
 use crate::server::{
-    DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_duplicate, short,
+    DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
+    is_duplicate, short,
 };
 
 /// Environment variable holding the URL of the test Postgres server (superuser connection).
@@ -41,11 +42,16 @@ const MUT_COPY_COMMENT: &str = "sptesting mut copy: ";
 /// Connections a test opens to its database.
 const TEST_POOL_SIZE: u32 = 5;
 
+/// Attempts of the `last_used` upsert on a deadlock or a serialization failure.
+const TOUCH_ATTEMPTS: u32 = 5;
+/// Pause before the first retry of the upsert, multiplied by the attempt number.
+const TOUCH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
+
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Kind of usage recorded in `sptesting_meta.last_used`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Usage {
+pub(crate) enum Usage {
     Template,
     Read,
 }
@@ -223,29 +229,45 @@ impl Project {
 
     /// Records the use of databases in `last_used`, under the shared lock of each hash: a
     /// removal in progress finishes first, and a later removal will see the new date.
-    async fn touch(&self, usages: &[(String, Usage)]) -> Result<()> {
+    pub(crate) async fn touch(&self, usages: &[(String, Usage)]) -> Result<()> {
         let mut meta = self.connect_meta().await?;
         let hashes: BTreeSet<&str> = usages.iter().map(|(hash, _)| hash.as_str()).collect();
         for hash in &hashes {
             self.server.lock_hash_shared(&mut meta, hash).await?;
         }
-        let (keys, kinds): (Vec<&str>, Vec<&str>) = usages
+        // Sorted and deduplicated pairs: every connection locks the rows of `last_used` in the
+        // same global order, so concurrent upserts cannot deadlock on each other.
+        let pairs: BTreeSet<(&str, &str)> = usages
             .iter()
             .map(|(hash, usage)| (hash.as_str(), usage.as_str()))
-            .unzip();
-        sqlx::query(
-            r#"
-            -- sptesting:touch
-            INSERT INTO last_used (hash, kind, used_at)
-            SELECT DISTINCT u.hash, u.kind, now()
-            FROM unnest($1::text[], $2::text[]) AS u(hash, kind)
-            ON CONFLICT (hash, kind) DO UPDATE SET used_at = EXCLUDED.used_at
-            "#,
-        )
-        .bind(&keys)
-        .bind(&kinds)
-        .execute(&mut meta)
-        .await?;
+            .collect();
+        let (keys, kinds): (Vec<&str>, Vec<&str>) = pairs.into_iter().unzip();
+        let mut attempt = 1;
+        loop {
+            let result = sqlx::query(
+                r#"
+                -- sptesting:touch
+                INSERT INTO last_used (hash, kind, used_at)
+                SELECT u.hash, u.kind, now()
+                FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS u(hash, kind, position)
+                ORDER BY u.position
+                ON CONFLICT (hash, kind) DO UPDATE SET used_at = EXCLUDED.used_at
+                "#,
+            )
+            .bind(&keys)
+            .bind(&kinds)
+            .execute(&mut meta)
+            .await;
+            match result {
+                Ok(_) => break,
+                // The date of last use is only a hint: a transient conflict is retried.
+                Err(error) if is_concurrency_conflict(&error) && attempt < TOUCH_ATTEMPTS => {
+                    tokio::time::sleep(TOUCH_BACKOFF * attempt).await;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         // Closing the connection releases the shared locks.
         meta.close().await?;
         Ok(())

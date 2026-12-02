@@ -517,6 +517,12 @@ pub fn is_duplicate(error: &sqlx::Error) -> bool {
     has_code(error, &["42P04", "42P07", "23505"])
 }
 
+/// Transient concurrency failure of a statement: SQLSTATE `40P01` (`deadlock_detected`) or
+/// `40001` (`serialization_failure`). Retrying the statement is safe.
+pub fn is_concurrency_conflict(error: &sqlx::Error) -> bool {
+    has_code(error, &["40P01", "40001"])
+}
+
 fn has_code(error: &sqlx::Error, codes: &[&str]) -> bool {
     error
         .as_database_error()
