@@ -4,10 +4,12 @@
 mod common;
 
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::FutureExt;
 use futures::future::join_all;
+use sptesting::__private::touch_templates;
 use sptesting::{Access, NodeStatus, SCHEMA_LABEL, ScenarioContext, ScenarioError};
 use sqlx::Connection;
 
@@ -585,5 +587,38 @@ async fn copy_time() -> TestResult {
     }
     admin.close().await?;
     project.purge().await?;
+    Ok(())
+}
+
+const TASKS: usize = 24;
+const HASHES: usize = 60;
+const ROUNDS: usize = 10;
+
+/// Overlapping sets of hashes, listed in opposite orders by the tasks: without a global
+/// order of the row locks, two concurrent upserts deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_touches_of_overlapping_sets_do_not_deadlock() -> TestResult {
+    let temp = TempProject::new(&[])?;
+    let project = Arc::new(temp.open()?);
+    let tag = unique_tag();
+    for round in 0..ROUNDS {
+        // Fresh hashes each round: the concurrent upserts insert the same new rows.
+        let hashes: Vec<String> = (0..HASHES)
+            .map(|i| format!("touch{tag}_{round}_{i:04}"))
+            .collect();
+        let tasks = (0..TASKS).map(|task| {
+            let project = project.clone();
+            let mut set = hashes.clone();
+            if task % 2 == 0 {
+                set.reverse();
+            }
+            // Rotates the start so that the sets overlap without being equal.
+            set.rotate_left((task + round) % HASHES);
+            async move { touch_templates(&project, &set).await }
+        });
+        for result in join_all(tasks).await {
+            result?;
+        }
+    }
     Ok(())
 }

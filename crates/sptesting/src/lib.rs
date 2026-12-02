@@ -75,9 +75,19 @@ pub mod __private {
 
     use crate::context::{Access, FromId, ScenarioContext, ScenarioRefs, TestOutcome};
     use crate::error::ScenarioError;
-    use crate::project::Project;
+    use crate::project::{Project, Usage};
 
     pub use tokio;
+
+    /// Records the use of the templates with these hashes in `last_used` (integration tests of
+    /// the concurrent writes to that table).
+    pub async fn touch_templates(project: &Project, hashes: &[String]) -> crate::Result<()> {
+        let usages: Vec<(String, Usage)> = hashes
+            .iter()
+            .map(|hash| (hash.clone(), Usage::Template))
+            .collect();
+        project.touch(&usages).await
+    }
 
     /// Parameters of a `#[scenario]` test.
     pub struct TestSpec {
