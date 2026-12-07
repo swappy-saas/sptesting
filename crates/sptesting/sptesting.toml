@@ -2,3 +2,4 @@
 schema = "tests/fixture/schema.sql"
 scenarios = "tests/fixture/scenarios"
 relations = "tests/fixture/relations.jsonnet"
+max_cache_size = "1TB"

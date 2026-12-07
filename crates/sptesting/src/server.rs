@@ -170,6 +170,25 @@ impl Server {
         Ok(result)
     }
 
+    /// Size on disk of a database, in bytes (0 if it was dropped in the meantime).
+    pub async fn size(&self, conn: &mut PgConnection, name: &str) -> Result<i64> {
+        let size: std::result::Result<Option<Option<i64>>, sqlx::Error> = sqlx::query_scalar(
+            r#"
+            -- sptesting:database_size
+            SELECT pg_database_size(oid)::bigint FROM pg_database WHERE datname = $1
+            "#,
+        )
+        .bind(name)
+        .fetch_optional(conn)
+        .await;
+        match size {
+            Ok(size) => Ok(size.flatten().unwrap_or(0)),
+            // The database disappeared between the lookup of its oid and the measure.
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42704") => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Does a database with this name exist?
     pub async fn exists(&self, conn: &mut PgConnection, name: &str) -> Result<bool> {
         Ok(sqlx::query_scalar(
@@ -510,7 +529,7 @@ fn lock_key(label: &str) -> i64 {
 }
 
 /// SQLSTATE `3D000` (`invalid_catalog_name`): the database does not exist.
-fn is_missing_database(error: &sqlx::Error) -> bool {
+pub(crate) fn is_missing_database(error: &sqlx::Error) -> bool {
     has_code(error, &["3D000"])
 }
 

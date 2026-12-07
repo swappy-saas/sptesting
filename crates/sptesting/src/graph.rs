@@ -2,7 +2,10 @@
 //!
 //! `scenarios/library.jsonnet` is a root (its parent is the T0 template = schema only);
 //! `scenarios/library/arrival.jsonnet` has `scenarios/library.jsonnet` as its parent. A node's hash
-//! is `sha256(hash(parent) + id + evaluated scenario JSON, keys sorted)`: any change that alters
+//! is `sha256(hash(parent) + evaluated scenario JSON, keys sorted)`: the id (the path of the file) is
+//! not part of it, so renaming or moving a scenario whose content does not change rebuilds
+//! nothing, and two scenarios with the same content under the same parent share their template.
+//! Any change that alters
 //! the rows of a scenario, whether in its own file or in a file it imports (`.libsonnet`, parent
 //! scenario…), changes its hash and that of all its descendants, and only theirs.
 
@@ -23,7 +26,7 @@ pub const SCHEMA_LABEL: &str = "<schema>";
 /// Template format version: changing it invalidates every existing template. Since templates
 /// are shared between checkouts/projects (e.g. git worktrees), it must change whenever the
 /// content built for a given schema and scenario changes (loading, introspection…).
-const FORMAT_VERSION: &str = "sptesting/1";
+const FORMAT_VERSION: &str = "sptesting/2";
 
 /// File of a scenario.
 #[derive(Debug, Clone)]
@@ -62,11 +65,9 @@ pub fn root_hash(schema: &[u8], relations: Option<&[u8]>) -> String {
     hex(&hasher.finalize())
 }
 
-fn node_hash(parent_hash: &str, id: &str, content: &[u8]) -> String {
+fn node_hash(parent_hash: &str, content: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(parent_hash.as_bytes());
-    hasher.update([0]);
-    hasher.update(id.as_bytes());
     hasher.update([0]);
     hasher.update(content);
     hex(&hasher.finalize())
@@ -124,7 +125,7 @@ impl ScenarioGraph {
                 ScenarioNode {
                     id: file.id.clone(),
                     path: file.path.clone(),
-                    hash: node_hash(&parent_hash, &file.id, &file.content),
+                    hash: node_hash(&parent_hash, &file.content),
                     parent,
                     depth,
                 },

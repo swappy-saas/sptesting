@@ -6,26 +6,27 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::NaiveDate;
-use futures::future::try_join_all;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, Executor as _, PgConnection, Row as _};
 use tokio::sync::{Mutex, OnceCell};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::context::{Access, ScenarioContext};
 use crate::dataset::Dataset;
 use crate::diff::diff;
 use crate::error::{Result, ScenarioError};
+use crate::eviction::{Candidate, eviction_order};
 use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, ScenarioNode, hex};
 use crate::jsonnet::{evaluate_file, evaluate_scenario};
 use crate::loader::{apply_diff, apply_schema};
 use crate::relations::Relations;
+use crate::scheduler::build_in_dependency_order;
 use crate::schema::{Schema, introspect};
 use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
-    is_duplicate, short,
+    is_duplicate, is_missing_database, short,
 };
 
 /// Environment variable holding the URL of the test Postgres server (superuser connection).
@@ -46,8 +47,6 @@ const TEST_POOL_SIZE: u32 = 5;
 const TOUCH_ATTEMPTS: u32 = 5;
 /// Pause before the first retry of the upsert, multiplied by the attempt number.
 const TOUCH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
-
-const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Kind of usage recorded in `sptesting_meta.last_used`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,6 +85,9 @@ pub struct Project {
     /// Only one preparation at a time within the process (other processes are serialized by
     /// the advisory locks of each hash).
     preparing: Mutex<()>,
+    /// Scenarios announced by the tests of the binary (see [`Project::register_scenarios`]).
+    registered: std::sync::Mutex<BTreeSet<String>>,
+    registered_prepared: OnceCell<()>,
     cache: std::sync::Mutex<Cache>,
     housekeeping: OnceCell<()>,
     meta_ready: OnceCell<()>,
@@ -116,6 +118,8 @@ impl Project {
             namespace,
             config,
             preparing: Mutex::new(()),
+            registered: std::sync::Mutex::new(BTreeSet::new()),
+            registered_prepared: OnceCell::new(),
             cache: std::sync::Mutex::new(Cache::default()),
             housekeeping: OnceCell::new(),
             meta_ready: OnceCell::new(),
@@ -174,9 +178,45 @@ impl Project {
         Plan::compute(&self.graph, scenarios, &existing)
     }
 
-    /// Builds the missing templates of the requested scenarios and their ancestors, in graph
-    /// order (independent branches in parallel), each under the lock of its hash. Returns the
-    /// executed plan.
+    /// Announces scenarios that tests of this process are going to open: the first
+    /// [`Project::open_scenario`] builds the templates of all of them at once instead of one test
+    /// at a time. Names that are not scenarios of the project are ignored here; a test that opens
+    /// one gets the usual error.
+    pub(crate) fn register_scenarios<'a>(&self, scenarios: impl IntoIterator<Item = &'a str>) {
+        self.registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(scenarios.into_iter().map(str::to_owned));
+    }
+
+    /// Builds, once per process, the templates of every registered scenario. A failure is only
+    /// logged: the scenario that caused it reports its own error when a test opens it, and the
+    /// other tests carry on.
+    async fn prepare_registered(&self) {
+        self.registered_prepared
+            .get_or_init(|| async {
+                let registered: Vec<String> = self
+                    .registered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter(|scenario| self.graph.node(scenario).is_ok())
+                    .cloned()
+                    .collect();
+                if registered.is_empty() {
+                    return;
+                }
+                let scenarios: Vec<&str> = registered.iter().map(String::as_str).collect();
+                if let Err(error) = self.prepare(&scenarios).await {
+                    warn!(%error, "sptesting: cannot prepare every registered scenario");
+                }
+            })
+            .await;
+    }
+
+    /// Builds the missing templates of the requested scenarios and their ancestors, each as
+    /// soon as its parent is built (at most `build_concurrency` at a time), under the lock of
+    /// its hash. Returns the executed plan.
     pub async fn prepare(&self, scenarios: &[&str]) -> Result<Plan> {
         let _guard = self.preparing.lock().await;
         let mut admin = self.server.connect_admin().await?;
@@ -192,15 +232,24 @@ impl Project {
         self.touch(&self.template_usages(&closure)).await?;
         self.ensure_root(&mut admin).await?;
         let schema = self.schema().await?;
-        for level in self.graph.levels(&closure) {
-            let databases = self.database_names(&mut admin).await?;
-            let builds = level
-                .into_iter()
-                .filter(|node| !databases.contains(&self.server.template_name(&node.hash)))
-                .map(|node| self.build_node(node, &schema));
-            try_join_all(builds).await?;
-        }
+        let databases = self.database_names(&mut admin).await?;
         admin.close().await?;
+        build_in_dependency_order(
+            &self.graph,
+            &closure,
+            self.config.build_concurrency,
+            |node| {
+                let built = databases.contains(&self.server.template_name(&node.hash));
+                let schema = &schema;
+                async move {
+                    if built {
+                        return Ok(());
+                    }
+                    self.build_node(node, schema).await
+                }
+            },
+        )
+        .await?;
         Ok(plan)
     }
 
@@ -535,7 +584,29 @@ impl Project {
     /// Opens a scenario for a test: a shared read-only copy, or a dedicated `mut` copy (to be
     /// removed with [`Project::drop_copy`]). The first call in the process runs the cleanup
     /// ([`Project::remove_unused`]).
+    ///
+    /// A template or a read copy removed by another process's cleanup since this process
+    /// prepared it is rebuilt under its hash lock, then the opening is retried once.
     pub async fn open_scenario(
+        &self,
+        scenario: &str,
+        access: Access,
+        today: Option<NaiveDate>,
+    ) -> Result<ScenarioContext> {
+        match self.open_scenario_once(scenario, access, today).await {
+            Err(ScenarioError::Database(error)) if is_missing_database(&error) => {
+                {
+                    let mut cache = self.cache();
+                    cache.prepared.remove(scenario);
+                    cache.readable.remove(scenario);
+                }
+                self.open_scenario_once(scenario, access, today).await
+            }
+            opened => opened,
+        }
+    }
+
+    async fn open_scenario_once(
         &self,
         scenario: &str,
         access: Access,
@@ -549,13 +620,15 @@ impl Project {
             let closure = self.graph.closure(&[scenario])?;
             self.touch(&self.template_usages(&closure)).await?;
         }
-        self.housekeeping
-            .get_or_try_init(|| async { self.remove_unused().await.map(|_| ()) })
-            .await?;
         if !already_prepared {
+            self.prepare_registered().await;
             self.prepare(&[scenario]).await?;
             self.cache().prepared.insert(scenario.to_owned());
         }
+        // After the preparation: what was just built has just been used and is spared.
+        self.housekeeping
+            .get_or_try_init(|| async { self.remove_unused().await.map(|_| ()) })
+            .await?;
         let dataset = self.dataset(scenario).await?;
         let template = self.server.template_name(&node.hash);
         let (database, options) = match access {
@@ -657,8 +730,7 @@ impl Project {
     /// Server cleanup, once per process (at the first [`Project::open_scenario`]) and one
     /// process at a time (global lock). Removes:
     /// - templates and read copies whose last use (`sptesting_meta.last_used`) is more than
-    ///   `retention_days` days old, or that have none and whose database is older than that
-    ///   delay;
+    ///   `retention` old, or that have none and whose database is older than that delay;
     /// - interrupted builds (`b_`/`p_`) whose lock nobody holds;
     /// - abandoned `mut` copies (older than one hour).
     ///
@@ -683,7 +755,7 @@ impl Project {
         admin: &mut PgConnection,
         meta: &mut PgConnection,
     ) -> Result<Vec<String>> {
-        let retention = i64::from(self.config.retention_days) * SECONDS_PER_DAY;
+        let retention = seconds(self.config.retention);
         let rows = sqlx::query(
             r#"
             -- sptesting:last_used_ages
@@ -750,6 +822,8 @@ impl Project {
             }
         }
 
+        self.evict_over_cap(admin, meta, &ages).await?;
+
         // Expired usage dates whose database no longer exists.
         let remaining: HashSet<(String, String)> = self
             .server
@@ -767,6 +841,69 @@ impl Project {
             .unzip();
         forget_usages(meta, &hashes, &kinds).await?;
         Ok(removed)
+    }
+
+    /// While the managed databases take more than `max_cache_size`, removes the least recently
+    /// used templates and read copies, skipping those that are connected or used less than
+    /// `min_age` ago.
+    async fn evict_over_cap(
+        &self,
+        admin: &mut PgConnection,
+        meta: &mut PgConnection,
+        ages: &HashMap<(String, String), i64>,
+    ) -> Result<()> {
+        let databases = self.server.databases(admin).await?;
+        let mut sizes = HashMap::with_capacity(databases.len());
+        let mut total = 0;
+        for database in &databases {
+            let size = self.server.size(admin, &database.name).await?;
+            total += size;
+            sizes.insert(database.name.clone(), size);
+        }
+        let max = i64::try_from(self.config.max_cache_size).unwrap_or(i64::MAX);
+        if total <= max {
+            return Ok(());
+        }
+        let min_age = seconds(self.config.min_age);
+        let mut candidates = Vec::new();
+        let mut by_name = HashMap::new();
+        for database in databases {
+            let Some(usage) = Usage::of(database.kind) else {
+                continue;
+            };
+            let key = (database.suffix.clone(), usage.as_str().to_owned());
+            // Without a usage date, the database is as old as its creation; with neither, it is
+            // considered in use.
+            let Some(idle_seconds) = ages.get(&key).copied().or(database.age_seconds) else {
+                continue;
+            };
+            candidates.push(Candidate {
+                name: database.name.clone(),
+                size_bytes: sizes.get(&database.name).copied().unwrap_or(0),
+                idle_seconds,
+                connections: database.connections,
+            });
+            by_name.insert(database.name.clone(), (database, usage));
+        }
+        for candidate in eviction_order(candidates, min_age) {
+            if total <= max {
+                break;
+            }
+            let Some((database, usage)) = by_name.remove(&candidate.name) else {
+                continue;
+            };
+            if !self.server.try_lock_hash(meta, &database.suffix).await? {
+                continue;
+            }
+            let dropped = self
+                .drop_unused(admin, meta, &database, usage, min_age)
+                .await;
+            self.server.unlock_hash(meta, &database.suffix).await?;
+            if dropped? {
+                total -= sizes.get(&database.name).copied().unwrap_or(0);
+            }
+        }
+        Ok(())
     }
 
     /// Removes an expired template or read copy, hash lock held: re-reads its last-use date (a
@@ -936,4 +1073,9 @@ fn comment_namespace(comment: &str) -> Option<&str> {
         .1
         .split(' ')
         .next()
+}
+
+/// Whole seconds of a duration, saturating.
+fn seconds(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }

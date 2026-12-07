@@ -2,7 +2,8 @@
 //!
 //! - `sptesting.toml` (looked up in the crate directory, then in its parents, typically at the
 //!   root of the workspace): `schema = "schema.sql"`, `scenarios = "scenarios"`,
-//!   `relations = "relations.jsonnet"` (optional), `retention_days = 3` (optional, at least 1).
+//!   `relations = "relations.jsonnet"` (optional), `retention = "24h"`, `min_age = "1h"`
+//!   and `max_cache_size = "4GB"` (all optional).
 //! - Postgres server: the one of `DATABASE_URL` (required: without it, tests fail), with a
 //!   superuser connection (creation of databases and of the read-only role, `SET ROLE`). The
 //!   database it names is only used for administration: sptesting creates its own databases next
@@ -17,6 +18,10 @@
 //!   exception: when one of those columns is NOT NULL, the table is written with
 //!   `session_replication_role = replica` (its triggers and foreign key checks are suspended,
 //!   and its foreign keys are verified afterwards).
+//! - Every `#[scenario]` registers its scenario when the binary starts: the first test of a
+//!   process builds the templates of all the registered scenarios and their ancestors at once
+//!   (each as soon as its parent is built, at most `build_concurrency` at a time), instead of
+//!   one test after the other.
 //! - Running the tests: e.g.
 //!   `DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test -p <crate>`.
 //! - A scenario evaluates to an object whose only keys are the namespaces `pg`, `s3` and
@@ -35,7 +40,9 @@
 //! - Cleanup by last use: every opening of a scenario and every build records, in
 //!   `sptesting_meta.last_used`, the use of the template of the scenario and of all its ancestors (and
 //!   of its read copy). On the first test of a process, templates and read copies unused for
-//!   `retention_days` days are dropped, as well as interrupted builds and abandoned `mut` copies.
+//!   `retention` are dropped, as well as interrupted builds and abandoned `mut` copies; then, while
+//!   the managed databases take more than `max_cache_size`, the least recently used ones are
+//!   dropped (never one with a connection, nor one used less than `min_age` ago).
 //!   A database missing from the current graph is never dropped for that reason alone: another
 //!   project may use it. Only databases whose name follows the naming scheme are managed: any
 //!   other database, even one starting with `sptesting_`, is never touched.
@@ -47,12 +54,14 @@ mod context;
 mod dataset;
 mod diff;
 mod error;
+mod eviction;
 mod graph;
 mod jsonnet;
 mod loader;
 mod order;
 mod project;
 mod relations;
+mod scheduler;
 mod schema;
 mod server;
 
@@ -80,7 +89,21 @@ pub mod __private {
     use crate::error::ScenarioError;
     use crate::project::{Project, Usage};
 
-    pub use tokio;
+    pub use {inventory, tokio};
+
+    /// A scenario named by a `#[scenario]` test, registered when the binary starts.
+    pub struct RegisteredScenario {
+        pub manifest_dir: &'static str,
+        pub scenario: &'static str,
+    }
+
+    inventory::collect!(RegisteredScenario);
+
+    /// Announces `scenarios` to `project` as the registered ones (integration tests of the
+    /// preparation of all the scenarios at once).
+    pub fn register_scenarios(project: &Project, scenarios: &[&str]) {
+        project.register_scenarios(scenarios.iter().copied());
+    }
 
     /// Records the use of the templates with these hashes in `last_used` (integration tests of
     /// the concurrent writes to that table).
@@ -115,6 +138,11 @@ pub mod __private {
             Ok(project) => Arc::new(project),
             Err(error) => panic!("sptesting: {error}"),
         };
+        project.register_scenarios(
+            inventory::iter::<RegisteredScenario>()
+                .filter(|registered| registered.manifest_dir == manifest_dir)
+                .map(|registered| registered.scenario),
+        );
         projects.insert(key, project.clone());
         project
     }

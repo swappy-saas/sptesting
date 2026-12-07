@@ -211,8 +211,19 @@ pub enum ScenarioError {
         #[source]
         source: Box<toml::de::Error>,
     },
-    #[error("invalid {path}: `retention_days` must be at least 1")]
-    InvalidRetention { path: PathBuf },
+    #[error("invalid {path}: `{key}` is \"{value}\", expected {expected}")]
+    InvalidSetting {
+        path: PathBuf,
+        key: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+    #[error(
+        "invalid {path}: `retention` and its deprecated spelling `retention_days` are both set"
+    )]
+    ConflictingRetention { path: PathBuf },
+    #[error("invalid {path}: `build_concurrency` must be at least 1")]
+    InvalidBuildConcurrency { path: PathBuf },
     #[error(
         "DATABASE_URL is not set: it must point to the Postgres server of the tests, as a superuser; sptesting creates its own databases next to the one it names (e.g. postgres://user:password@localhost:5432/postgres)"
     )]

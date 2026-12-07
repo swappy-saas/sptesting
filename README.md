@@ -36,11 +36,11 @@ data). sptesting addresses both:
 
 ```toml
 [dev-dependencies]
-sptesting = "0.3"
+sptesting = "0.4"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 
-`sptesting` 0.2.x and 0.3.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
+`sptesting` 0.2.x to 0.4.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
 sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
 a `pg` namespace (see [Scenario format](#scenario-format)).
 
@@ -53,7 +53,10 @@ a `pg` namespace (see [Scenario format](#scenario-format)).
    schema = "tests/schema.sql"
    scenarios = "tests/scenarios"
    # relations = "tests/relations.jsonnet"  # optional, see below
-   # retention_days = 3                     # optional, default 3, at least 1
+   # retention = "24h"                      # optional, unused databases are dropped after it (s, m, h, d)
+   # min_age = "1h"                         # optional, the size cap never drops a database used more recently
+   # max_cache_size = "4GB"                 # optional, cap on the size of all sptesting databases
+   # build_concurrency = 8                  # optional, templates built at once, at least 1
    ```
 
 2. A schema, `tests/schema.sql`:
@@ -318,7 +321,10 @@ at the end of the test, even when it panics or returns an error.
 ## Template tree and shared cache
 
 Every scenario is a node of a tree whose root is the schema alone. A node's hash covers the
-schema, the relations, the evaluated scenario and its ancestors; databases are named after it:
+schema, the relations, the evaluated scenario and its ancestors, but not the name of the
+scenario: renaming or moving a scenario without changing what it evaluates to rebuilds nothing,
+and two scenarios with the same content under the same parent share one template and one read
+copy. Databases are named after the hash:
 
 - `sptesting_t_<hash>`: template of a node;
 - `sptesting_r_<hash>`: shared read-only copy of a scenario;
@@ -329,13 +335,31 @@ Because names only depend on content, several checkouts of the same repository (
 worktrees, CI jobs on a shared server…) reuse each other's templates. Builds happen under an
 advisory lock per hash, so concurrent test processes never build the same template twice.
 
+Every `#[scenario]` registers its scenario when the test binary starts. The first test of a
+process builds the templates of all the registered scenarios and of their ancestors at once, not
+one test after the other: each template starts as soon as its parent is built, with at most
+`build_concurrency` builds in flight (default: the number of CPUs, at most 8). A registered
+scenario that cannot be built or does not exist only fails the tests that use it. Running a
+single test therefore also builds the templates of the other scenarios of its binary, the first
+time.
+
 ## Cleanup and retention
 
 Every use of a scenario records the last use of its template, of the templates of its
 ancestors and of its read copy. On the first test of a process, sptesting drops:
 
-- templates and read copies unused for more than `retention_days` days (default 3);
-- interrupted builds and abandoned `mut` copies.
+- templates and read copies unused for more than `retention` (default `"24h"`; units `s`, `m`,
+  `h`, `d`);
+- interrupted builds and abandoned `mut` copies;
+- then, while all the sptesting databases of the server take more than `max_cache_size` (default
+  `"4GB"`; units `B`, `KB`, `MB`, `GB`, `TB`, powers of 1024), the least recently used templates
+  and read copies, oldest first. A database with an open connection, or used less than `min_age`
+  ago (default `"1h"`), is never dropped, so a template another process has just built is safe.
+
+The cleanup runs after the templates of the registered scenarios are built, so what has just
+been built is spared. `retention_days = N` is deprecated: it still works (as `retention = "Nd"`)
+and logs a warning; setting both is an error. Every template is switched back from
+`IS_TEMPLATE` before it is dropped.
 
 Only databases whose name follows this naming scheme are managed: any other database on the
 server, even one starting with `sptesting_`, is never touched. A database is never dropped just

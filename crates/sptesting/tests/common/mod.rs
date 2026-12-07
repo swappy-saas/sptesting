@@ -60,10 +60,17 @@ impl TempProject {
 
     /// Writes `sptesting.toml`, with `extra` (additional TOML lines).
     pub fn write_config(&self, extra: &str) -> BoxResult<()> {
+        // The size cap applies to every database of the server: tests keep it out of reach
+        // unless they set their own.
+        let cap = if extra.contains("max_cache_size") {
+            ""
+        } else {
+            "max_cache_size = \"1TB\"\n"
+        };
         fs::write(
             self.root.join("sptesting.toml"),
             format!(
-                "schema = \"schema.sql\"\nscenarios = \"scenarios\"\nrelations = \"relations.jsonnet\"\n{extra}"
+                "schema = \"schema.sql\"\nscenarios = \"scenarios\"\nrelations = \"relations.jsonnet\"\n{cap}{extra}"
             ),
         )?;
         Ok(())
