@@ -28,17 +28,21 @@ Conventions for contributors and coding agents working on this repository.
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
-DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --workspace
+cargo test --workspace
 ```
 
-- Tests need a Postgres server reachable through `DATABASE_URL` with a **superuser**
-  connection (sptesting creates and drops its own `sptesting_*` databases and a read-only role).
+- Without `DATABASE_URL`, the tests run on the embedded Postgres server (under
+  `target/sptesting/postgres`); with it, on that server, through a **superuser** connection
+  (sptesting creates and drops its own `sptesting_*` databases and a read-only role).
+- The Redis tests download Valkey (Linux, macOS) or use the binary named by
+  `SPTESTING_VALKEY_BIN`.
 - Clippy and the tests must pass without warnings or failures.
 
 ## Compatibility rules
 
 - When the public API or the behavior visible to users changes (configuration, scenario
-  format, `#[scenario]` arguments, `ScenarioContext`), update `README.md` in the same change.
+  format, `#[scenario]` arguments, `ScenarioContext`), update `README.md` and `CHANGELOG.md` in
+  the same change.
 - Templates are shared between checkouts and named after the hash of their content. When the
   content **built** into a template changes for the same schema and scenarios (loading,
   introspection, generated values, id derivation…), bump `FORMAT_VERSION` in
@@ -78,8 +82,14 @@ first.
    The organization must have authorized the crates.io application on GitHub, and
    the person who adds the team must be a member of it.
 
-4. **Next releases**: bump `version` in `[workspace.package]` (and the `version` of the
-   `sptesting_macros` dependency in `[workspace.dependencies]`), merge into `main`, then push a
-   tag `vX.Y.Z` matching that version. `.github/workflows/release.yml` checks that the tag
+4. **Valkey binaries for macOS**: when `VALKEY_VERSION` (`crates/sptesting/src/valkey.rs`)
+   changes, run the `Valkey binaries` workflow (Actions → Valkey binaries → Run workflow, with
+   that version) before publishing: it attaches the macOS builds to the release
+   `binaries-valkey-<version>`, from which sptesting downloads them. The Linux checksums of
+   `LINUX_ARCHIVES` come from the `.sha256` files of download.valkey.io.
+5. **Next releases**: add the notes of the version to `CHANGELOG.md`, bump `version` in
+   `[workspace.package]` (and the `version` of the `sptesting_macros` dependency in
+   `[workspace.dependencies]`), merge into `main`, then push a tag `vX.Y.Z` matching that
+   version. `.github/workflows/release.yml` checks that the tag
    matches the crate versions, gets a short-lived token from crates.io (Trusted Publishing) and
    publishes `sptesting_macros` then `sptesting`.
