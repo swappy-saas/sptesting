@@ -1,0 +1,75 @@
+name: Valkey binaries
+
+# Builds `valkey-server` for macOS (arm64 and x86_64) from the Valkey sources and attaches the
+# archives, each with its SHA-256 checksum (`<archive>.sha256`), to the release
+# `binaries-valkey-<version>` of this repository. sptesting downloads them when a test uses
+# Redis on macOS (on Linux it downloads the official builds of download.valkey.io).
+#
+# Run it once per Valkey version, before publishing a sptesting version whose
+# `VALKEY_VERSION` (crates/sptesting/src/valkey.rs) is that version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Valkey version (the `VALKEY_VERSION` of crates/sptesting/src/valkey.rs)
+        required: true
+        default: "9.2.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ inputs.version }}
+      NAME: valkey-${{ inputs.version }}-macos-${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Build
+        run: |
+          curl -fsSL "https://github.com/valkey-io/valkey/archive/refs/tags/${VERSION}.tar.gz" -o source.tar.gz
+          tar xzf source.tar.gz
+          make -C "valkey-${VERSION}" -j"$(sysctl -n hw.ncpu)" BUILD_TLS=no valkey-server
+      - name: Package
+        run: |
+          mkdir -p "${NAME}/bin"
+          cp "valkey-${VERSION}/src/valkey-server" "${NAME}/bin/"
+          cp "valkey-${VERSION}/COPYING" "${NAME}/"
+          "${NAME}/bin/valkey-server" --version
+          tar czf "${NAME}.tar.gz" "${NAME}"
+          shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: binaries-valkey-${{ inputs.version }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach the archives to the release
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Valkey ${VERSION} for macOS" --latest=false \
+              --notes "\`valkey-server\` ${VERSION} built for macOS from the Valkey sources, downloaded by sptesting when a test uses Redis. Not a release of sptesting itself."
+          fi
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
