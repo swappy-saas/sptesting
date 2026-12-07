@@ -17,6 +17,7 @@ use crate::context::{Access, ScenarioContext};
 use crate::dataset::Dataset;
 use crate::diff::diff;
 use crate::error::{Result, ScenarioError};
+use crate::eviction::{Candidate, eviction_order};
 use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, ScenarioNode, hex};
 use crate::jsonnet::{evaluate_file, evaluate_scenario};
 use crate::loader::{apply_diff, apply_schema};
@@ -46,8 +47,6 @@ const TEST_POOL_SIZE: u32 = 5;
 const TOUCH_ATTEMPTS: u32 = 5;
 /// Pause before the first retry of the upsert, multiplied by the attempt number.
 const TOUCH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
-
-const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Kind of usage recorded in `sptesting_meta.last_used`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -599,14 +598,15 @@ impl Project {
             let closure = self.graph.closure(&[scenario])?;
             self.touch(&self.template_usages(&closure)).await?;
         }
-        self.housekeeping
-            .get_or_try_init(|| async { self.remove_unused().await.map(|_| ()) })
-            .await?;
         if !already_prepared {
             self.prepare_registered().await;
             self.prepare(&[scenario]).await?;
             self.cache().prepared.insert(scenario.to_owned());
         }
+        // After the preparation: what was just built has just been used and is spared.
+        self.housekeeping
+            .get_or_try_init(|| async { self.remove_unused().await.map(|_| ()) })
+            .await?;
         let dataset = self.dataset(scenario).await?;
         let template = self.server.template_name(&node.hash);
         let (database, options) = match access {
@@ -708,8 +708,7 @@ impl Project {
     /// Server cleanup, once per process (at the first [`Project::open_scenario`]) and one
     /// process at a time (global lock). Removes:
     /// - templates and read copies whose last use (`sptesting_meta.last_used`) is more than
-    ///   `retention_days` days old, or that have none and whose database is older than that
-    ///   delay;
+    ///   `retention` old, or that have none and whose database is older than that delay;
     /// - interrupted builds (`b_`/`p_`) whose lock nobody holds;
     /// - abandoned `mut` copies (older than one hour).
     ///
@@ -734,7 +733,7 @@ impl Project {
         admin: &mut PgConnection,
         meta: &mut PgConnection,
     ) -> Result<Vec<String>> {
-        let retention = i64::from(self.config.retention_days) * SECONDS_PER_DAY;
+        let retention = seconds(self.config.retention);
         let rows = sqlx::query(
             r#"
             -- sptesting:last_used_ages
@@ -801,6 +800,8 @@ impl Project {
             }
         }
 
+        self.evict_over_cap(admin, meta, &ages).await?;
+
         // Expired usage dates whose database no longer exists.
         let remaining: HashSet<(String, String)> = self
             .server
@@ -818,6 +819,69 @@ impl Project {
             .unzip();
         forget_usages(meta, &hashes, &kinds).await?;
         Ok(removed)
+    }
+
+    /// While the managed databases take more than `max_cache_size`, removes the least recently
+    /// used templates and read copies, skipping those that are connected or used less than
+    /// `min_age` ago.
+    async fn evict_over_cap(
+        &self,
+        admin: &mut PgConnection,
+        meta: &mut PgConnection,
+        ages: &HashMap<(String, String), i64>,
+    ) -> Result<()> {
+        let databases = self.server.databases(admin).await?;
+        let mut sizes = HashMap::with_capacity(databases.len());
+        let mut total = 0;
+        for database in &databases {
+            let size = self.server.size(admin, &database.name).await?;
+            total += size;
+            sizes.insert(database.name.clone(), size);
+        }
+        let max = i64::try_from(self.config.max_cache_size).unwrap_or(i64::MAX);
+        if total <= max {
+            return Ok(());
+        }
+        let min_age = seconds(self.config.min_age);
+        let mut candidates = Vec::new();
+        let mut by_name = HashMap::new();
+        for database in databases {
+            let Some(usage) = Usage::of(database.kind) else {
+                continue;
+            };
+            let key = (database.suffix.clone(), usage.as_str().to_owned());
+            // Without a usage date, the database is as old as its creation; with neither, it is
+            // considered in use.
+            let Some(idle_seconds) = ages.get(&key).copied().or(database.age_seconds) else {
+                continue;
+            };
+            candidates.push(Candidate {
+                name: database.name.clone(),
+                size_bytes: sizes.get(&database.name).copied().unwrap_or(0),
+                idle_seconds,
+                connections: database.connections,
+            });
+            by_name.insert(database.name.clone(), (database, usage));
+        }
+        for candidate in eviction_order(candidates, min_age) {
+            if total <= max {
+                break;
+            }
+            let Some((database, usage)) = by_name.remove(&candidate.name) else {
+                continue;
+            };
+            if !self.server.try_lock_hash(meta, &database.suffix).await? {
+                continue;
+            }
+            let dropped = self
+                .drop_unused(admin, meta, &database, usage, min_age)
+                .await;
+            self.server.unlock_hash(meta, &database.suffix).await?;
+            if dropped? {
+                total -= sizes.get(&database.name).copied().unwrap_or(0);
+            }
+        }
+        Ok(())
     }
 
     /// Removes an expired template or read copy, hash lock held: re-reads its last-use date (a
@@ -987,4 +1051,9 @@ fn comment_namespace(comment: &str) -> Option<&str> {
         .1
         .split(' ')
         .next()
+}
+
+/// Whole seconds of a duration, saturating.
+fn seconds(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }

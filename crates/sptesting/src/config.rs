@@ -1,14 +1,24 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
+use tracing::warn;
 
 use crate::error::{Result, ScenarioError};
 
 pub const CONFIG_FILE: &str = "sptesting.toml";
 
-/// Default retention (in days) of unused templates and read-only copies.
-pub const DEFAULT_RETENTION_DAYS: u32 = 3;
+/// Default retention of unused templates and read-only copies.
+const DEFAULT_RETENTION: Duration = Duration::from_secs(24 * 3600);
+
+/// Default delay after its last use during which a database is never removed by the size cap.
+const DEFAULT_MIN_AGE: Duration = Duration::from_secs(3600);
+
+/// Default cap on the total size of the managed databases.
+const DEFAULT_MAX_CACHE_SIZE: u64 = 4 << 30;
+
+const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Upper bound of the default number of concurrent template builds: each build holds a few
 /// connections, and several test processes may build at once.
@@ -21,7 +31,11 @@ struct RawConfig {
     schema: PathBuf,
     scenarios: PathBuf,
     relations: Option<PathBuf>,
+    retention: Option<String>,
+    /// Deprecated spelling of `retention`, in days.
     retention_days: Option<u32>,
+    min_age: Option<String>,
+    max_cache_size: Option<String>,
     build_concurrency: Option<usize>,
 }
 
@@ -36,9 +50,13 @@ pub struct Config {
     pub scenarios: PathBuf,
     /// Optional relation aliases file.
     pub relations: Option<PathBuf>,
-    /// Days without use after which cleanup removes a template or a read-only copy
-    /// (at least 1).
-    pub retention_days: u32,
+    /// Time without use after which cleanup removes a template or a read-only copy.
+    pub retention: Duration,
+    /// Time after its last use during which the size cap never removes a database.
+    pub min_age: Duration,
+    /// Cap on the total size of the managed databases, in bytes: above it, cleanup removes the
+    /// least recently used ones.
+    pub max_cache_size: u64,
     /// Maximum number of templates built at the same time (at least 1; by default the number of
     /// CPUs, at most 8).
     pub build_concurrency: usize,
@@ -71,10 +89,44 @@ impl Config {
                 path: path.clone(),
                 source: Box::new(source),
             })?;
-        let retention_days = raw.retention_days.unwrap_or(DEFAULT_RETENTION_DAYS);
-        if retention_days == 0 {
-            return Err(ScenarioError::InvalidRetention { path });
-        }
+        let invalid = |key: &'static str, value: &str, expected: &'static str| {
+            ScenarioError::InvalidSetting {
+                path: path.clone(),
+                key,
+                value: value.to_owned(),
+                expected,
+            }
+        };
+        let retention = match (&raw.retention, raw.retention_days) {
+            (Some(_), Some(_)) => return Err(ScenarioError::ConflictingRetention { path }),
+            (Some(value), None) => parse_duration(value)
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| invalid("retention", value, DURATION_EXPECTED))?,
+            (None, Some(0)) => {
+                return Err(invalid(
+                    "retention_days",
+                    "0",
+                    "a number of days, at least 1",
+                ));
+            }
+            (None, Some(days)) => {
+                warn!("sptesting: `retention_days` is deprecated, use `retention = \"{days}d\"`");
+                Duration::from_secs(u64::from(days) * SECONDS_PER_DAY)
+            }
+            (None, None) => DEFAULT_RETENTION,
+        };
+        let min_age = match &raw.min_age {
+            Some(value) => {
+                parse_duration(value).ok_or_else(|| invalid("min_age", value, DURATION_EXPECTED))?
+            }
+            None => DEFAULT_MIN_AGE,
+        };
+        let max_cache_size = match &raw.max_cache_size {
+            Some(value) => {
+                parse_size(value).ok_or_else(|| invalid("max_cache_size", value, SIZE_EXPECTED))?
+            }
+            None => DEFAULT_MAX_CACHE_SIZE,
+        };
         let build_concurrency = match raw.build_concurrency {
             Some(0) => return Err(ScenarioError::InvalidBuildConcurrency { path }),
             Some(count) => count,
@@ -90,7 +142,9 @@ impl Config {
             schema: root.join(raw.schema),
             scenarios: root.join(raw.scenarios),
             relations: raw.relations.map(|relations| root.join(relations)),
-            retention_days,
+            retention,
+            min_age,
+            max_cache_size,
             build_concurrency,
             root,
         })
@@ -103,4 +157,67 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+const DURATION_EXPECTED: &str = "a number followed by s, m, h or d (e.g. \"24h\")";
+const SIZE_EXPECTED: &str = "a number followed by B, KB, MB, GB or TB (e.g. \"4GB\")";
+
+/// Splits `"24h"` into its number and its unit.
+fn split_unit(value: &str) -> Option<(u64, &str)> {
+    let value = value.trim();
+    let end = value.find(|character: char| !character.is_ascii_digit())?;
+    let (number, unit) = value.split_at(end);
+    Some((number.parse().ok()?, unit.trim()))
+}
+
+/// Duration written as a number and a unit: `s`, `m`, `h` or `d`.
+fn parse_duration(value: &str) -> Option<Duration> {
+    let (number, unit) = split_unit(value)?;
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => SECONDS_PER_DAY,
+        _ => return None,
+    };
+    Some(Duration::from_secs(number.checked_mul(seconds)?))
+}
+
+/// Size written as a number and a unit (powers of 1024): `B`, `KB`, `MB`, `GB` or `TB`.
+fn parse_size(value: &str) -> Option<u64> {
+    let (number, unit) = split_unit(value)?;
+    let multiplier: u64 = match unit.to_ascii_uppercase().as_str() {
+        "B" => 1,
+        "KB" => 1 << 10,
+        "MB" => 1 << 20,
+        "GB" => 1 << 30,
+        "TB" => 1 << 40,
+        _ => return None,
+    };
+    number.checked_mul(multiplier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_are_parsed_with_their_unit() {
+        assert_eq!(parse_duration("24h"), Some(Duration::from_secs(86_400)));
+        assert_eq!(parse_duration("3d"), Some(Duration::from_secs(259_200)));
+        assert_eq!(parse_duration("90 m"), Some(Duration::from_secs(5_400)));
+        assert_eq!(parse_duration("45s"), Some(Duration::from_secs(45)));
+        assert_eq!(parse_duration("24"), None);
+        assert_eq!(parse_duration("h"), None);
+        assert_eq!(parse_duration("2w"), None);
+    }
+
+    #[test]
+    fn sizes_are_parsed_with_their_unit() {
+        assert_eq!(parse_size("4GB"), Some(4 << 30));
+        assert_eq!(parse_size("512mb"), Some(512 << 20));
+        assert_eq!(parse_size("1TB"), Some(1 << 40));
+        assert_eq!(parse_size("10"), None);
+        assert_eq!(parse_size("1PB"), None);
+    }
 }

@@ -355,17 +355,20 @@ async fn housekeeping_keeps_the_current_databases_of_another_project() -> TestRe
     Ok(())
 }
 
-/// Housekeeping removes the templates and read copies unused for more than `retention_days`
-/// days, but not the ancestor of a recently opened scenario. Shortest allowed retention
-/// (1 day) and ages below the default retention: the housekeeping of the other tests, running
-/// at the same time on the same server, does not touch these databases.
+/// Housekeeping removes the templates and read copies unused for more than `retention`, but not
+/// the ancestor of a recently opened scenario. A retention of 24 hours and ages below it: the
+/// housekeeping of the other tests, running at the same time on the same server, does not touch
+/// these databases.
 #[tokio::test]
 async fn unused_databases_are_dropped_after_the_retention_but_not_the_ancestors_of_a_used_one()
 -> TestResult {
     let temp = tree()?;
-    temp.write_config("retention_days = 1\n")?;
+    temp.write_config("retention = \"24h\"\n")?;
     let project = temp.open()?;
-    assert_eq!(project.config().retention_days, 1);
+    assert_eq!(
+        project.config().retention,
+        std::time::Duration::from_secs(86_400)
+    );
     project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
     let t3 = project
         .open_scenario("t1/t3", Access::ReadOnly, None)
@@ -397,18 +400,67 @@ async fn unused_databases_are_dropped_after_the_retention_but_not_the_ancestors_
     Ok(())
 }
 
-/// `retention_days = 0` is rejected.
+/// Invalid or contradictory retention settings are rejected, and the deprecated `retention_days`
+/// still works.
 #[test]
-fn a_zero_retention_is_rejected() -> TestResult {
+fn retention_settings_are_validated() -> TestResult {
     let temp = TempProject::new(&[("t1", T1)])?;
-    temp.write_config("retention_days = 0\n")?;
-    let Err(error) = sptesting::Project::open(&temp.root, "postgres://localhost/postgres") else {
-        panic!("a zero retention must be rejected");
+    let open = |extra: &str| -> BoxResult<Result<std::time::Duration, ScenarioError>> {
+        temp.write_config(extra)?;
+        Ok(
+            sptesting::Project::open(&temp.root, "postgres://localhost/postgres")
+                .map(|project| project.config().retention),
+        )
     };
-    assert!(
-        matches!(error, ScenarioError::InvalidRetention { .. }),
-        "{error}"
+    for invalid in [
+        "retention = \"0h\"\n",
+        "retention = \"24\"\n",
+        "retention_days = 0\n",
+    ] {
+        assert!(
+            matches!(open(invalid)?, Err(ScenarioError::InvalidSetting { .. })),
+            "{invalid}"
+        );
+    }
+    assert!(matches!(
+        open("retention = \"2d\"\nretention_days = 2\n")?,
+        Err(ScenarioError::ConflictingRetention { .. })
+    ));
+    assert_eq!(
+        open("retention_days = 2\n")??,
+        std::time::Duration::from_secs(172_800)
     );
+    assert_eq!(
+        open("retention = \"36h\"\n")??,
+        std::time::Duration::from_secs(129_600)
+    );
+    assert_eq!(open("")??, std::time::Duration::from_secs(86_400));
+    for invalid in ["min_age = \"soon\"\n", "max_cache_size = \"4\"\n"] {
+        assert!(
+            matches!(open(invalid)?, Err(ScenarioError::InvalidSetting { .. })),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
+
+/// An expired database with an open connection is not removed, its idle sibling is.
+#[tokio::test]
+async fn an_expired_database_with_a_connection_is_kept() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    let scenario = project
+        .open_scenario("t1/t3", Access::ReadOnly, None)
+        .await?;
+    let copy = scenario.database().to_owned();
+    let template = project.template_database("t1/t3")?;
+    age_usage(&copy, 36).await?;
+    age_usage(&template, 36).await?;
+    project.remove_unused().await?;
+    assert!(exists(&copy).await?, "connected read copy kept");
+    assert!(!exists(&template).await?, "idle expired template dropped");
+    scenario.db().close().await;
+    project.purge().await?;
     Ok(())
 }
 

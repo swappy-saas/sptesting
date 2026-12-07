@@ -2,7 +2,8 @@
 //!
 //! - `sptesting.toml` (looked up in the crate directory, then in its parents, typically at the
 //!   root of the workspace): `schema = "schema.sql"`, `scenarios = "scenarios"`,
-//!   `relations = "relations.jsonnet"` (optional), `retention_days = 3` (optional, at least 1).
+//!   `relations = "relations.jsonnet"` (optional), `retention = "24h"`, `min_age = "1h"`
+//!   and `max_cache_size = "4GB"` (all optional).
 //! - Postgres server: the one of `DATABASE_URL` (required: without it, tests fail), with a
 //!   superuser connection (creation of databases and of the read-only role, `SET ROLE`). The
 //!   database it names is only used for administration: sptesting creates its own databases next
@@ -39,7 +40,9 @@
 //! - Cleanup by last use: every opening of a scenario and every build records, in
 //!   `sptesting_meta.last_used`, the use of the template of the scenario and of all its ancestors (and
 //!   of its read copy). On the first test of a process, templates and read copies unused for
-//!   `retention_days` days are dropped, as well as interrupted builds and abandoned `mut` copies.
+//!   `retention` are dropped, as well as interrupted builds and abandoned `mut` copies; then, while
+//!   the managed databases take more than `max_cache_size`, the least recently used ones are
+//!   dropped (never one with a connection, nor one used less than `min_age` ago).
 //!   A database missing from the current graph is never dropped for that reason alone: another
 //!   project may use it. Only databases whose name follows the naming scheme are managed: any
 //!   other database, even one starting with `sptesting_`, is never touched.
@@ -51,6 +54,7 @@ mod context;
 mod dataset;
 mod diff;
 mod error;
+mod eviction;
 mod graph;
 mod jsonnet;
 mod loader;

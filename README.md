@@ -53,7 +53,9 @@ a `pg` namespace (see [Scenario format](#scenario-format)).
    schema = "tests/schema.sql"
    scenarios = "tests/scenarios"
    # relations = "tests/relations.jsonnet"  # optional, see below
-   # retention_days = 3                     # optional, default 3, at least 1
+   # retention = "24h"                      # optional, unused databases are dropped after it (s, m, h, d)
+   # min_age = "1h"                         # optional, the size cap never drops a database used more recently
+   # max_cache_size = "4GB"                 # optional, cap on the size of all sptesting databases
    # build_concurrency = 8                  # optional, templates built at once, at least 1
    ```
 
@@ -346,8 +348,18 @@ time.
 Every use of a scenario records the last use of its template, of the templates of its
 ancestors and of its read copy. On the first test of a process, sptesting drops:
 
-- templates and read copies unused for more than `retention_days` days (default 3);
-- interrupted builds and abandoned `mut` copies.
+- templates and read copies unused for more than `retention` (default `"24h"`; units `s`, `m`,
+  `h`, `d`);
+- interrupted builds and abandoned `mut` copies;
+- then, while all the sptesting databases of the server take more than `max_cache_size` (default
+  `"4GB"`; units `B`, `KB`, `MB`, `GB`, `TB`, powers of 1024), the least recently used templates
+  and read copies, oldest first. A database with an open connection, or used less than `min_age`
+  ago (default `"1h"`), is never dropped, so a template another process has just built is safe.
+
+The cleanup runs after the templates of the registered scenarios are built, so what has just
+been built is spared. `retention_days = N` is deprecated: it still works (as `retention = "Nd"`)
+and logs a warning; setting both is an error. Every template is switched back from
+`IS_TEMPLATE` before it is dropped.
 
 Only databases whose name follows this naming scheme are managed: any other database on the
 server, even one starting with `sptesting_`, is never touched. A database is never dropped just
