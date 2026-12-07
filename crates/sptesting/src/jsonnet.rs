@@ -6,7 +6,13 @@ use jrsonnet_evaluator::trace::PathResolver;
 use jrsonnet_evaluator::{FileImportResolver, State};
 use serde_json::Value;
 
+use crate::dataset::json_kind;
 use crate::error::{Result, ScenarioError};
+
+/// Namespace of a scenario that describes Postgres rows.
+pub(crate) const PG: &str = "pg";
+/// Namespaces reserved for later versions.
+pub(crate) const RESERVED: [&str; 2] = ["s3", "redis"];
 
 /// Evaluates `path` (`import`s are resolved relative to the file) and returns its JSON.
 pub fn evaluate_file(path: &Path) -> Result<Value> {
@@ -30,4 +36,41 @@ pub fn evaluate_file(path: &Path) -> Result<Value> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Evaluates the scenario file `path` and returns the content of its `pg` namespace (an
+/// empty object when the scenario has none).
+///
+/// The root of a scenario is an object whose only keys are `pg`, `s3` and `redis`.
+pub fn evaluate_scenario(path: &Path) -> Result<Value> {
+    let value = evaluate_file(path)?;
+    let Value::Object(mut root) = value else {
+        return Err(ScenarioError::ScenarioRootNotObject {
+            path: path.to_path_buf(),
+            kind: json_kind(&value),
+        });
+    };
+    if let Some(key) = root
+        .keys()
+        .find(|key| *key != PG && !RESERVED.contains(&key.as_str()))
+    {
+        return Err(ScenarioError::UnknownNamespace {
+            path: path.to_path_buf(),
+            key: key.clone(),
+        });
+    }
+    if let Some(namespace) = RESERVED.iter().find(|name| root.contains_key(**name)) {
+        return Err(ScenarioError::UnsupportedNamespace {
+            path: path.to_path_buf(),
+            namespace: (*namespace).to_owned(),
+        });
+    }
+    match root.remove(PG) {
+        None => Ok(Value::Object(serde_json::Map::new())),
+        Some(pg @ Value::Object(_)) => Ok(pg),
+        Some(other) => Err(ScenarioError::PgNotObject {
+            path: path.to_path_buf(),
+            kind: json_kind(&other),
+        }),
+    }
 }

@@ -1,6 +1,6 @@
 //! Relation aliases (`relations.jsonnet`):
 //! `'members.roles': { via: ['library_cards', 'library_card_roles'], target: 'roles' }`
-//! allows writing `roles: ['@roles.borrower']` in a `members` row; the link rows are created
+//! allows writing `roles: ['@pg.roles.borrower']` in a `members` row; the link rows are created
 //! automatically.
 
 use std::collections::BTreeMap;

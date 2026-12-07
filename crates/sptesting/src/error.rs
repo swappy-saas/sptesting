@@ -101,7 +101,7 @@ pub enum MappingError {
         column: String,
     },
     #[error(
-        "relation alias `{alias}` in row `{table}.{key}` expects a list of references `'@{target}.<key>'`"
+        "relation alias `{alias}` in row `{table}.{key}` expects a list of references `'@pg.{target}.<key>'`"
     )]
     InvalidAliasValue {
         table: String,
@@ -121,6 +121,8 @@ pub enum MappingError {
     },
     #[error("invalid relation alias `{alias}`: {reason}")]
     InvalidRelation { alias: String, reason: String },
+    #[error(transparent)]
+    Reference(#[from] ReferenceError),
     #[error("invalid reference `{reference}`: unknown table{suggestion}")]
     ReferenceUnknownTable {
         reference: String,
@@ -233,6 +235,18 @@ pub enum ScenarioError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("scenario {path} must evaluate to an object, not {kind}")]
+    ScenarioRootNotObject { path: PathBuf, kind: &'static str },
+    #[error(
+        "scenario {path} has the top-level key `{key}`: the root of a scenario only holds the namespaces `pg`, `s3` and `redis`; put the tables under `pg: {{ … }}`"
+    )]
+    UnknownNamespace { path: PathBuf, key: String },
+    #[error(
+        "scenario {path} uses the `{namespace}` namespace, which this version of sptesting does not support yet"
+    )]
+    UnsupportedNamespace { path: PathBuf, namespace: String },
+    #[error("the `pg` namespace of scenario {path} must be an object of tables, not {kind}")]
+    PgNotObject { path: PathBuf, kind: &'static str },
     #[error("the introspected schema of the root template is missing: prepare a scenario first")]
     MissingSchemaCache,
     #[error("cannot serialize the introspected schema: {0}")]
@@ -266,9 +280,11 @@ pub enum ScenarioError {
         constraint: String,
         count: i64,
     },
-    #[error("invalid reference `{reference}`: expected `@table.key`")]
-    InvalidReferenceSyntax { reference: String },
-    #[error("unknown reference `{reference}`: expected `@table.key` naming a row of the scenario")]
+    #[error(transparent)]
+    Reference(#[from] ReferenceError),
+    #[error(
+        "unknown reference \"{reference}\": expected \"@pg.<table>.<key>\" naming a row of the scenario"
+    )]
     UnknownReference { reference: String },
     #[error("`{reference}` has id {id} which does not convert to {target}")]
     UnconvertibleReference {
@@ -282,6 +298,35 @@ pub enum ScenarioError {
         #[source]
         source: Box<ScenarioError>,
     },
+}
+
+/// A reference string (`@pg.<table>.<key>`) that cannot be resolved because of its form.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReferenceError {
+    #[error("invalid reference \"{reference}\": expected \"@pg.<table>.<key>\"")]
+    Invalid { reference: String },
+    #[error(
+        "unknown reference \"{reference}\": references are namespaced, did you mean \"{suggestion}\"?"
+    )]
+    NotNamespaced {
+        reference: String,
+        suggestion: String,
+    },
+    #[error("unknown reference \"{reference}\": namespace \"{namespace}\" not supported yet")]
+    UnsupportedNamespace {
+        reference: String,
+        namespace: String,
+    },
+}
+
+impl MappingError {
+    /// Converts a reference parsing error, replacing a malformed reference by `invalid`.
+    pub(crate) fn from_reference(error: ReferenceError, invalid: impl FnOnce() -> Self) -> Self {
+        match error {
+            ReferenceError::Invalid { .. } => invalid(),
+            other => Self::Reference(other),
+        }
+    }
 }
 
 pub type Result<T, E = ScenarioError> = std::result::Result<T, E>;

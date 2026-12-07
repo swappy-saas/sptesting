@@ -19,7 +19,7 @@ use crate::dataset::Dataset;
 use crate::diff::diff;
 use crate::error::{Result, ScenarioError};
 use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, ScenarioNode, hex};
-use crate::jsonnet::evaluate_file;
+use crate::jsonnet::{evaluate_file, evaluate_scenario};
 use crate::loader::{apply_diff, apply_schema};
 use crate::relations::Relations;
 use crate::schema::{Schema, introspect};
@@ -518,7 +518,7 @@ impl Project {
         let node = self.graph.node(scenario)?;
         let schema = self.schema().await?;
         let relations = self.relations(&schema).await?;
-        let json = evaluate_file(&node.path)?;
+        let json = evaluate_scenario(&node.path)?;
         let dataset = Dataset::build(&schema, &relations, &json).map_err(|source| {
             ScenarioError::Mapping {
                 scenario: scenario.to_owned(),
