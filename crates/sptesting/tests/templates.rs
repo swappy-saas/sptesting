@@ -704,3 +704,131 @@ async fn concurrent_touches_of_overlapping_sets_do_not_deadlock() -> TestResult 
     }
     Ok(())
 }
+
+/// The first test to open a scenario builds the templates of every registered scenario, whether
+/// or not they are the ones the tests open.
+#[tokio::test]
+async fn registered_scenarios_are_prepared_at_once() -> TestResult {
+    let temp = tree()?;
+    let project = Arc::new(temp.open()?);
+    let all = ["t1", "t1/t2", "t1/t3", "t1/t2/t4"];
+    sptesting::__private::register_scenarios(&project, &all);
+
+    let first = project
+        .open_scenario("t1/t3", Access::ReadOnly, None)
+        .await?;
+    first.db().close().await;
+    for scenario in all {
+        assert!(
+            exists(&project.template_database(scenario)?).await?,
+            "{scenario} is built by the first open"
+        );
+    }
+    assert!(project.plan(&all).await?.is_up_to_date());
+
+    // Tests starting together on a cold project all get their scenario.
+    let other_temp = tree()?;
+    let other = Arc::new(other_temp.open()?);
+    sptesting::__private::register_scenarios(&other, &all);
+    let opened = join_all(all.map(|scenario| {
+        let other = other.clone();
+        async move { other.open_scenario(scenario, Access::ReadOnly, None).await }
+    }))
+    .await;
+    for scenario in opened {
+        scenario?.db().close().await;
+    }
+    project.purge().await?;
+    other.purge().await?;
+    Ok(())
+}
+
+/// A registered scenario that does not exist fails the test that uses it, with the usual error,
+/// and no other.
+#[tokio::test]
+async fn a_missing_registered_scenario_does_not_stop_the_others() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    sptesting::__private::register_scenarios(&project, &["t1/t2", "ghost"]);
+
+    let scenario = project
+        .open_scenario("t1/t2", Access::ReadOnly, None)
+        .await?;
+    assert_eq!(count(scenario.db(), "members").await?, 2);
+    scenario.db().close().await;
+    let Err(error) = project.open_scenario("ghost", Access::ReadOnly, None).await else {
+        panic!("an unknown scenario must be rejected");
+    };
+    assert!(
+        matches!(error, ScenarioError::UnknownScenario { .. }),
+        "{error}"
+    );
+    project.purge().await?;
+    Ok(())
+}
+
+/// Moving a scenario without changing its content rebuilds nothing.
+#[tokio::test]
+async fn renaming_a_scenario_does_not_rebuild_it() -> TestResult {
+    let temp = TempProject::new(&[("t1", T1), ("t1/t2", T2)])?;
+    let project = temp.open()?;
+    project.prepare(&["t1/t2"]).await?;
+    let template = project.template_database("t1/t2")?;
+
+    std::fs::rename(
+        temp.root.join("scenarios/t1/t2.jsonnet"),
+        temp.root.join("scenarios/t1/renamed.jsonnet"),
+    )?;
+    let renamed = temp.open()?;
+    assert!(renamed.plan(&["t1/renamed"]).await?.is_up_to_date());
+    assert_eq!(renamed.template_database("t1/renamed")?, template);
+    project.purge().await?;
+    Ok(())
+}
+
+/// Two scenarios with the same content under the same parent share their template and their
+/// read copy, and each still opens on its own.
+#[tokio::test]
+async fn identical_scenarios_share_their_template() -> TestResult {
+    let temp = TempProject::new(&[("t1", T1), ("t1/a", T2), ("t1/b", T2)])?;
+    let project = temp.open()?;
+    assert_eq!(
+        project.template_database("t1/a")?,
+        project.template_database("t1/b")?
+    );
+    project.prepare(&["t1/a", "t1/b"]).await?;
+    assert!(project.plan(&["t1/a", "t1/b"]).await?.is_up_to_date());
+
+    let left = project
+        .open_scenario("t1/a", Access::ReadOnly, None)
+        .await?;
+    let right = project
+        .open_scenario("t1/b", Access::ReadOnly, None)
+        .await?;
+    assert_eq!(left.database(), right.database());
+    assert_eq!(count(right.db(), "members").await?, 2);
+    left.db().close().await;
+    right.db().close().await;
+    let writable = project.open_scenario("t1/b", Access::Mutable, None).await?;
+    assert_eq!(count(writable.db(), "members").await?, 2);
+    let database = writable.database().to_owned();
+    writable.db().close().await;
+    project.drop_copy(&database).await?;
+    project.purge().await?;
+    Ok(())
+}
+
+/// `build_concurrency = 0` is rejected.
+#[test]
+fn a_zero_build_concurrency_is_rejected() -> TestResult {
+    let temp = TempProject::new(&[("t1", T1)])?;
+    temp.write_config("build_concurrency = 0\n")?;
+    let Err(error) = sptesting::Project::open(&temp.root, "postgres://localhost/postgres") else {
+        panic!("a zero build concurrency must be rejected");
+    };
+    assert!(
+        matches!(error, ScenarioError::InvalidBuildConcurrency { .. }),
+        "{error}"
+    );
+    Ok(())
+}

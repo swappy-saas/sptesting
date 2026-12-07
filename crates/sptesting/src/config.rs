@@ -10,6 +10,10 @@ pub const CONFIG_FILE: &str = "sptesting.toml";
 /// Default retention (in days) of unused templates and read-only copies.
 pub const DEFAULT_RETENTION_DAYS: u32 = 3;
 
+/// Upper bound of the default number of concurrent template builds: each build holds a few
+/// connections, and several test processes may build at once.
+const MAX_DEFAULT_BUILD_CONCURRENCY: usize = 8;
+
 /// Contents of `sptesting.toml` (paths relative to the file).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +22,7 @@ struct RawConfig {
     scenarios: PathBuf,
     relations: Option<PathBuf>,
     retention_days: Option<u32>,
+    build_concurrency: Option<usize>,
 }
 
 /// Resolved configuration: all paths are absolute.
@@ -34,6 +39,9 @@ pub struct Config {
     /// Days without use after which cleanup removes a template or a read-only copy
     /// (at least 1).
     pub retention_days: u32,
+    /// Maximum number of templates built at the same time (at least 1; by default the number of
+    /// CPUs, at most 8).
+    pub build_concurrency: usize,
 }
 
 impl Config {
@@ -67,6 +75,13 @@ impl Config {
         if retention_days == 0 {
             return Err(ScenarioError::InvalidRetention { path });
         }
+        let build_concurrency = match raw.build_concurrency {
+            Some(0) => return Err(ScenarioError::InvalidBuildConcurrency { path }),
+            Some(count) => count,
+            None => std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_DEFAULT_BUILD_CONCURRENCY),
+        };
         let root = root.canonicalize().map_err(|source| ScenarioError::Io {
             path: root.to_path_buf(),
             source,
@@ -76,6 +91,7 @@ impl Config {
             scenarios: root.join(raw.scenarios),
             relations: raw.relations.map(|relations| root.join(relations)),
             retention_days,
+            build_concurrency,
             root,
         })
     }

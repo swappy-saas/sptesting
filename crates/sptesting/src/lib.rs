@@ -17,6 +17,10 @@
 //!   exception: when one of those columns is NOT NULL, the table is written with
 //!   `session_replication_role = replica` (its triggers and foreign key checks are suspended,
 //!   and its foreign keys are verified afterwards).
+//! - Every `#[scenario]` registers its scenario when the binary starts: the first test of a
+//!   process builds the templates of all the registered scenarios and their ancestors at once
+//!   (each as soon as its parent is built, at most `build_concurrency` at a time), instead of
+//!   one test after the other.
 //! - Running the tests: e.g.
 //!   `DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test -p <crate>`.
 //! - A scenario evaluates to an object whose only keys are the namespaces `pg`, `s3` and
@@ -53,6 +57,7 @@ mod loader;
 mod order;
 mod project;
 mod relations;
+mod scheduler;
 mod schema;
 mod server;
 
@@ -80,7 +85,21 @@ pub mod __private {
     use crate::error::ScenarioError;
     use crate::project::{Project, Usage};
 
-    pub use tokio;
+    pub use {inventory, tokio};
+
+    /// A scenario named by a `#[scenario]` test, registered when the binary starts.
+    pub struct RegisteredScenario {
+        pub manifest_dir: &'static str,
+        pub scenario: &'static str,
+    }
+
+    inventory::collect!(RegisteredScenario);
+
+    /// Announces `scenarios` to `project` as the registered ones (integration tests of the
+    /// preparation of all the scenarios at once).
+    pub fn register_scenarios(project: &Project, scenarios: &[&str]) {
+        project.register_scenarios(scenarios.iter().copied());
+    }
 
     /// Records the use of the templates with these hashes in `last_used` (integration tests of
     /// the concurrent writes to that table).
@@ -115,6 +134,11 @@ pub mod __private {
             Ok(project) => Arc::new(project),
             Err(error) => panic!("sptesting: {error}"),
         };
+        project.register_scenarios(
+            inventory::iter::<RegisteredScenario>()
+                .filter(|registered| registered.manifest_dir == manifest_dir)
+                .map(|registered| registered.scenario),
+        );
         projects.insert(key, project.clone());
         project
     }

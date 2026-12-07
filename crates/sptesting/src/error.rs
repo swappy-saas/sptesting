@@ -213,6 +213,8 @@ pub enum ScenarioError {
     },
     #[error("invalid {path}: `retention_days` must be at least 1")]
     InvalidRetention { path: PathBuf },
+    #[error("invalid {path}: `build_concurrency` must be at least 1")]
+    InvalidBuildConcurrency { path: PathBuf },
     #[error(
         "DATABASE_URL is not set: it must point to the Postgres server of the tests, as a superuser; sptesting creates its own databases next to the one it names (e.g. postgres://user:password@localhost:5432/postgres)"
     )]

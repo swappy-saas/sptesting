@@ -263,6 +263,13 @@ fn expand(args: ScenarioArgs, function: ItemFn) -> syn::Result<proc_macro2::Toke
     };
 
     Ok(quote! {
+        ::sptesting::__private::inventory::submit! {
+            ::sptesting::__private::RegisteredScenario {
+                manifest_dir: ::core::env!("CARGO_MANIFEST_DIR"),
+                scenario: #scenario,
+            }
+        }
+
         #(#attributes)*
         #[::sptesting::__private::tokio::test(#runtime crate = "::sptesting::__private::tokio")]
         #visibility async fn #name() {

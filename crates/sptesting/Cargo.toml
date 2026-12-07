@@ -15,6 +15,7 @@ futures = "0.3.32"
 # jrsonnet 0.5.0-pre98 depends on serde-saphyr, whose requirement on thiserror is incompatible
 # with the thiserror 2 used here: stay on pre97 and pin its sub-crates, otherwise cargo mixes
 # them with pre98 releases.
+inventory = "0.3.21"
 jrsonnet-evaluator = "=0.5.0-pre97"
 jrsonnet-interner = "=0.5.0-pre97"
 jrsonnet-macros = "=0.5.0-pre97"

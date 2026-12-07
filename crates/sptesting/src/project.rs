@@ -6,12 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::NaiveDate;
-use futures::future::try_join_all;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, Executor as _, PgConnection, Row as _};
 use tokio::sync::{Mutex, OnceCell};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::context::{Access, ScenarioContext};
@@ -22,6 +21,7 @@ use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, Scenari
 use crate::jsonnet::{evaluate_file, evaluate_scenario};
 use crate::loader::{apply_diff, apply_schema};
 use crate::relations::Relations;
+use crate::scheduler::build_in_dependency_order;
 use crate::schema::{Schema, introspect};
 use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
@@ -86,6 +86,9 @@ pub struct Project {
     /// Only one preparation at a time within the process (other processes are serialized by
     /// the advisory locks of each hash).
     preparing: Mutex<()>,
+    /// Scenarios announced by the tests of the binary (see [`Project::register_scenarios`]).
+    registered: std::sync::Mutex<BTreeSet<String>>,
+    registered_prepared: OnceCell<()>,
     cache: std::sync::Mutex<Cache>,
     housekeeping: OnceCell<()>,
     meta_ready: OnceCell<()>,
@@ -116,6 +119,8 @@ impl Project {
             namespace,
             config,
             preparing: Mutex::new(()),
+            registered: std::sync::Mutex::new(BTreeSet::new()),
+            registered_prepared: OnceCell::new(),
             cache: std::sync::Mutex::new(Cache::default()),
             housekeeping: OnceCell::new(),
             meta_ready: OnceCell::new(),
@@ -174,9 +179,45 @@ impl Project {
         Plan::compute(&self.graph, scenarios, &existing)
     }
 
-    /// Builds the missing templates of the requested scenarios and their ancestors, in graph
-    /// order (independent branches in parallel), each under the lock of its hash. Returns the
-    /// executed plan.
+    /// Announces scenarios that tests of this process are going to open: the first
+    /// [`Project::open_scenario`] builds the templates of all of them at once instead of one test
+    /// at a time. Names that are not scenarios of the project are ignored here; a test that opens
+    /// one gets the usual error.
+    pub(crate) fn register_scenarios<'a>(&self, scenarios: impl IntoIterator<Item = &'a str>) {
+        self.registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(scenarios.into_iter().map(str::to_owned));
+    }
+
+    /// Builds, once per process, the templates of every registered scenario. A failure is only
+    /// logged: the scenario that caused it reports its own error when a test opens it, and the
+    /// other tests carry on.
+    async fn prepare_registered(&self) {
+        self.registered_prepared
+            .get_or_init(|| async {
+                let registered: Vec<String> = self
+                    .registered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter(|scenario| self.graph.node(scenario).is_ok())
+                    .cloned()
+                    .collect();
+                if registered.is_empty() {
+                    return;
+                }
+                let scenarios: Vec<&str> = registered.iter().map(String::as_str).collect();
+                if let Err(error) = self.prepare(&scenarios).await {
+                    warn!(%error, "sptesting: cannot prepare every registered scenario");
+                }
+            })
+            .await;
+    }
+
+    /// Builds the missing templates of the requested scenarios and their ancestors, each as
+    /// soon as its parent is built (at most `build_concurrency` at a time), under the lock of
+    /// its hash. Returns the executed plan.
     pub async fn prepare(&self, scenarios: &[&str]) -> Result<Plan> {
         let _guard = self.preparing.lock().await;
         let mut admin = self.server.connect_admin().await?;
@@ -192,15 +233,24 @@ impl Project {
         self.touch(&self.template_usages(&closure)).await?;
         self.ensure_root(&mut admin).await?;
         let schema = self.schema().await?;
-        for level in self.graph.levels(&closure) {
-            let databases = self.database_names(&mut admin).await?;
-            let builds = level
-                .into_iter()
-                .filter(|node| !databases.contains(&self.server.template_name(&node.hash)))
-                .map(|node| self.build_node(node, &schema));
-            try_join_all(builds).await?;
-        }
+        let databases = self.database_names(&mut admin).await?;
         admin.close().await?;
+        build_in_dependency_order(
+            &self.graph,
+            &closure,
+            self.config.build_concurrency,
+            |node| {
+                let built = databases.contains(&self.server.template_name(&node.hash));
+                let schema = &schema;
+                async move {
+                    if built {
+                        return Ok(());
+                    }
+                    self.build_node(node, schema).await
+                }
+            },
+        )
+        .await?;
         Ok(plan)
     }
 
@@ -553,6 +603,7 @@ impl Project {
             .get_or_try_init(|| async { self.remove_unused().await.map(|_| ()) })
             .await?;
         if !already_prepared {
+            self.prepare_registered().await;
             self.prepare(&[scenario]).await?;
             self.cache().prepared.insert(scenario.to_owned());
         }

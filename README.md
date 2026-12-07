@@ -54,6 +54,7 @@ a `pg` namespace (see [Scenario format](#scenario-format)).
    scenarios = "tests/scenarios"
    # relations = "tests/relations.jsonnet"  # optional, see below
    # retention_days = 3                     # optional, default 3, at least 1
+   # build_concurrency = 8                  # optional, templates built at once, at least 1
    ```
 
 2. A schema, `tests/schema.sql`:
@@ -318,7 +319,10 @@ at the end of the test, even when it panics or returns an error.
 ## Template tree and shared cache
 
 Every scenario is a node of a tree whose root is the schema alone. A node's hash covers the
-schema, the relations, the evaluated scenario and its ancestors; databases are named after it:
+schema, the relations, the evaluated scenario and its ancestors, but not the name of the
+scenario: renaming or moving a scenario without changing what it evaluates to rebuilds nothing,
+and two scenarios with the same content under the same parent share one template and one read
+copy. Databases are named after the hash:
 
 - `sptesting_t_<hash>`: template of a node;
 - `sptesting_r_<hash>`: shared read-only copy of a scenario;
@@ -328,6 +332,14 @@ schema, the relations, the evaluated scenario and its ancestors; databases are n
 Because names only depend on content, several checkouts of the same repository (git
 worktrees, CI jobs on a shared server…) reuse each other's templates. Builds happen under an
 advisory lock per hash, so concurrent test processes never build the same template twice.
+
+Every `#[scenario]` registers its scenario when the test binary starts. The first test of a
+process builds the templates of all the registered scenarios and of their ancestors at once, not
+one test after the other: each template starts as soon as its parent is built, with at most
+`build_concurrency` builds in flight (default: the number of CPUs, at most 8). A registered
+scenario that cannot be built or does not exist only fails the tests that use it. Running a
+single test therefore also builds the templates of the other scenarios of its binary, the first
+time.
 
 ## Cleanup and retention
 
