@@ -13,9 +13,10 @@ use tokio::sync::{Mutex, OnceCell};
 use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::context::{Access, ScenarioContext};
+use crate::context::{Access, OpenedScenario, ScenarioContext};
 use crate::dataset::Dataset;
 use crate::diff::diff;
+use crate::embedded::embedded_postgres_url;
 use crate::error::{Result, ScenarioError};
 use crate::eviction::{Candidate, eviction_order};
 use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, ScenarioNode, hex};
@@ -28,9 +29,20 @@ use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
     is_duplicate, is_missing_database, short,
 };
+use crate::stores::Stores;
+use crate::valkey;
 
 /// Environment variable holding the URL of the test Postgres server (superuser connection).
 pub const DATABASE_URL_VARIABLE: &str = "DATABASE_URL";
+
+/// URL of the test Postgres server: `DATABASE_URL` when it is set, otherwise the embedded server
+/// (see [`embedded_postgres_url`]), installed and started if needed.
+pub fn database_url() -> Result<String> {
+    match std::env::var(DATABASE_URL_VARIABLE) {
+        Ok(url) => Ok(url),
+        Err(_) => embedded_postgres_url(),
+    }
+}
 
 /// Prefix of the comment set on each template (`COMMENT ON DATABASE`), followed by the
 /// fingerprint of the project that built it and the node label.
@@ -98,6 +110,7 @@ struct Cache {
     schema: Option<Arc<Schema>>,
     relations: Option<Arc<Relations>>,
     datasets: HashMap<String, Arc<Dataset>>,
+    stores: HashMap<String, Arc<Stores>>,
     prepared: HashSet<String>,
     readable: HashSet<String>,
 }
@@ -126,12 +139,11 @@ impl Project {
         })
     }
 
-    /// Like [`Project::open`], with the server from `DATABASE_URL` (the database it names is
-    /// only used for administration: sptesting creates its own databases alongside it).
+    /// Like [`Project::open`], with the server of [`database_url`]: `DATABASE_URL` (the database
+    /// it names is only used for administration: sptesting creates its own databases alongside
+    /// it), or the embedded server when it is not set.
     pub fn from_env(start: &Path) -> Result<Self> {
-        let url =
-            std::env::var(DATABASE_URL_VARIABLE).map_err(|_| ScenarioError::MissingDatabaseUrl)?;
-        Self::open(start, &url)
+        Self::open(start, &database_url()?)
     }
 
     pub fn config(&self) -> &Config {
@@ -567,7 +579,7 @@ impl Project {
         let node = self.graph.node(scenario)?;
         let schema = self.schema().await?;
         let relations = self.relations(&schema).await?;
-        let json = evaluate_scenario(&node.path)?;
+        let json = evaluate_scenario(&node.path)?.pg;
         let dataset = Dataset::build(&schema, &relations, &json).map_err(|source| {
             ScenarioError::Mapping {
                 scenario: scenario.to_owned(),
@@ -581,8 +593,32 @@ impl Project {
         Ok(dataset)
     }
 
+    /// Objects and entries of the `s3` and `redis` namespaces of a scenario (evaluated once per
+    /// process).
+    pub(crate) fn stores(&self, scenario: &str) -> Result<Arc<Stores>> {
+        if let Some(stores) = self.cache().stores.get(scenario).cloned() {
+            return Ok(stores);
+        }
+        let node = self.graph.node(scenario)?;
+        let evaluated = evaluate_scenario(&node.path)?;
+        let stores =
+            Stores::parse(evaluated.s3.as_ref(), evaluated.redis.as_ref()).map_err(|source| {
+                ScenarioError::Store {
+                    scenario: scenario.to_owned(),
+                    source: Box::new(source),
+                }
+            })?;
+        let stores = Arc::new(stores);
+        self.cache()
+            .stores
+            .insert(scenario.to_owned(), stores.clone());
+        Ok(stores)
+    }
+
     /// Opens a scenario for a test: a shared read-only copy, or a dedicated `mut` copy (to be
-    /// removed with [`Project::drop_copy`]). The first call in the process runs the cleanup
+    /// removed with [`Project::drop_copy`]), a fresh in-memory S3 store and, when the scenario
+    /// has Redis databases, logical databases of the Valkey server of the process (emptied by
+    /// [`Project::run`]). The first call in the process runs the cleanup
     /// ([`Project::remove_unused`]).
     ///
     /// A template or a read copy removed by another process's cleanup since this process
@@ -630,12 +666,46 @@ impl Project {
             .get_or_try_init(|| async { self.remove_unused().await.map(|_| ()) })
             .await?;
         let dataset = self.dataset(scenario).await?;
-        let template = self.server.template_name(&node.hash);
+        let stores = self.stores(scenario)?;
+        let redis = if stores.redis.is_empty() {
+            None
+        } else {
+            Some(valkey::lease(&stores.redis).await?)
+        };
+        let opened = self.open_database(scenario, &node.hash, access).await;
+        let (database, pool) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                if let Some(redis) = &redis {
+                    // The error of the opening is the one reported.
+                    let _ = valkey::release(redis).await;
+                }
+                return Err(error);
+            }
+        };
+        Ok(ScenarioContext::new(OpenedScenario {
+            pool,
+            dataset,
+            stores,
+            redis,
+            scenario: scenario.to_owned(),
+            today,
+            database,
+            access,
+        }))
+    }
+
+    /// Database of a test and its pool.
+    async fn open_database(
+        &self,
+        scenario: &str,
+        hash: &str,
+        access: Access,
+    ) -> Result<(String, sqlx::PgPool)> {
+        let template = self.server.template_name(hash);
         let (database, options) = match access {
             Access::ReadOnly => {
-                let name = self
-                    .ensure_read_copy(scenario, &node.hash, &template)
-                    .await?;
+                let name = self.ensure_read_copy(scenario, hash, &template).await?;
                 let options = self.server.admin_options(&name);
                 (name, options)
             }
@@ -665,8 +735,17 @@ impl Project {
                 })
             });
         }
-        let pool = pool.connect_with(options).await?;
-        Ok(ScenarioContext::new(pool, dataset, today, database, access))
+        match pool.connect_with(options).await {
+            Ok(pool) => Ok((database, pool)),
+            Err(error) => {
+                if access == Access::Mutable
+                    && let Err(dropped) = self.drop_copy(&database).await
+                {
+                    warn!(%database, error = %dropped, "sptesting: cannot drop the test database");
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Shared read copy of a scenario (created once under the lock of its hash, reused by all

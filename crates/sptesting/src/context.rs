@@ -12,9 +12,12 @@ use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::dataset::{Dataset, IdValue};
+use crate::dataset::{Dataset, IdValue, Reference, parse_reference};
 use crate::error::ScenarioError;
 use crate::project::Project;
+use crate::s3::S3Store;
+use crate::stores::Stores;
+use crate::valkey::{self, RedisLease};
 
 /// Access of a test to its database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +32,25 @@ pub enum Access {
 pub struct ScenarioContext {
     pool: PgPool,
     dataset: Arc<Dataset>,
+    stores: Arc<Stores>,
+    s3: S3Store,
+    redis: Option<RedisLease>,
+    scenario: String,
     today: Option<NaiveDate>,
     database: String,
     access: Access,
+}
+
+/// Parts of an opened scenario, assembled by [`Project::open_scenario`].
+pub(crate) struct OpenedScenario {
+    pub pool: PgPool,
+    pub dataset: Arc<Dataset>,
+    pub stores: Arc<Stores>,
+    pub redis: Option<RedisLease>,
+    pub scenario: String,
+    pub today: Option<NaiveDate>,
+    pub database: String,
+    pub access: Access,
 }
 
 /// Types into which the id of a row can be converted.
@@ -86,7 +105,8 @@ impl FromId for String {
 ///
 /// Implement it with `#[derive(ScenarioRefs)]`: each field carries the reference of a row of
 /// the scenario in `#[scenario_ref("@pg.<table>.<key>")]` and has the type of the column of that row
-/// (any [`FromId`] type).
+/// (any [`FromId`] type), or the reference of an S3 object or a Redis entry
+/// (`@s3.<bucket>.<object>`, `@redis.<database>.<entry>`) and the type `String` (its key).
 ///
 /// ```ignore
 /// #[derive(ScenarioRefs)]
@@ -130,19 +150,17 @@ impl<E: Debug> TestOutcome for Result<(), E> {
 }
 
 impl ScenarioContext {
-    pub(crate) fn new(
-        pool: PgPool,
-        dataset: Arc<Dataset>,
-        today: Option<NaiveDate>,
-        database: String,
-        access: Access,
-    ) -> Self {
+    pub(crate) fn new(opened: OpenedScenario) -> Self {
         Self {
-            pool,
-            dataset,
-            today,
-            database,
-            access,
+            s3: S3Store::from_scenario(&opened.stores.s3),
+            pool: opened.pool,
+            dataset: opened.dataset,
+            stores: opened.stores,
+            redis: opened.redis,
+            scenario: opened.scenario,
+            today: opened.today,
+            database: opened.database,
+            access: opened.access,
         }
     }
 
@@ -151,7 +169,9 @@ impl ScenarioContext {
         &self.pool
     }
 
-    /// Id of the row `@pg.<table>.<key>`, in the type of the column (`i32`, `i64`, `Uuid`…).
+    /// Id of the row `@pg.<table>.<key>`, in the type of the column (`i32`, `i64`, `Uuid`…), or
+    /// key of the object `@s3.<bucket>.<object>` or of the entry `@redis.<database>.<entry>`
+    /// (as a `String`).
     ///
     /// Panics if the reference is unknown or does not convert: that is a bug in the test. See
     /// [`ScenarioContext::try_id`] for the fallible variant.
@@ -162,19 +182,58 @@ impl ScenarioContext {
         }
     }
 
-    /// Id of the row `@pg.<table>.<key>`, in the type of the column; an error if the reference is
-    /// unknown or does not convert.
+    /// Same as [`ScenarioContext::id`]; an error if the reference is unknown or does not
+    /// convert.
     pub fn try_id<T: FromId>(&self, reference: &str) -> Result<T, ScenarioError> {
-        let Some(id) = self.dataset.id(reference)? else {
-            return Err(ScenarioError::UnknownReference {
-                reference: reference.to_owned(),
-            });
+        let unknown = || ScenarioError::UnknownReference {
+            reference: reference.to_owned(),
+        };
+        let key = match parse_reference(reference)? {
+            Reference::Row { .. } => None,
+            Reference::S3 { path } => Some(self.stores.s3_key(path).ok_or_else(unknown)?),
+            Reference::Redis { database, entry } => {
+                Some(self.stores.redis_key(database, entry).ok_or_else(unknown)?)
+            }
+        };
+        let key = key.map(|key| IdValue::Text(key.to_owned()));
+        let id = match &key {
+            Some(key) => key,
+            None => self.dataset.id(reference)?.ok_or_else(unknown)?,
         };
         T::from_id(id).ok_or_else(|| ScenarioError::UnconvertibleReference {
             reference: reference.to_owned(),
             id: id.to_sql_text(),
             target: type_name::<T>(),
         })
+    }
+
+    /// In-memory S3 store of the test, prefilled from the `s3` namespace of the scenario.
+    pub fn s3(&self) -> &S3Store {
+        &self.s3
+    }
+
+    /// URL (`redis://127.0.0.1:<port>/<db>`) of the Redis database `database` of the scenario:
+    /// a logical database of the Valkey server of the process, filled from the scenario and
+    /// dedicated to this test.
+    ///
+    /// Panics if the scenario has no such database. See [`ScenarioContext::try_redis_url`] for
+    /// the fallible variant.
+    pub fn redis_url(&self, database: &str) -> String {
+        match self.try_redis_url(database) {
+            Ok(url) => url,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Same as [`ScenarioContext::redis_url`]; an error if the scenario has no such database.
+    pub fn try_redis_url(&self, database: &str) -> Result<String, ScenarioError> {
+        self.redis
+            .as_ref()
+            .and_then(|lease| lease.url(database))
+            .ok_or_else(|| ScenarioError::UnknownRedisDatabase {
+                scenario: self.scenario.clone(),
+                database: database.to_owned(),
+            })
     }
 
     /// Current date of the test: the one of `today = "…"`, otherwise the real date (UTC).
@@ -215,8 +274,8 @@ enum Failure {
 
 impl Project {
     /// Runs `body` on the scenario `scenario` (`today` freezes the date of the context). A `mut`
-    /// copy is dropped at the end even if `body` panics or returns an error; the failure is then
-    /// propagated as a panic.
+    /// copy is dropped and the Redis databases are emptied at the end, even if `body` panics or
+    /// returns an error; the failure is then propagated as a panic.
     pub async fn run<F, Fut>(
         &self,
         scenario: &str,
@@ -233,6 +292,7 @@ impl Project {
             Err(error) => panic!("scenario `{scenario}`: {error}"),
         };
         let database = opened.database.clone();
+        let redis = opened.redis.clone();
         let failure = match AssertUnwindSafe(body(opened)).catch_unwind().await {
             Ok(outcome) => outcome.into_failure().err().map(Failure::Error),
             Err(payload) => Some(Failure::Panic(payload)),
@@ -241,6 +301,11 @@ impl Project {
             && let Err(error) = self.drop_copy(&database).await
         {
             warn!(%database, %error, "sptesting: cannot drop the test database");
+        }
+        if let Some(redis) = &redis
+            && let Err(error) = valkey::release(redis).await
+        {
+            warn!(%error, "sptesting: cannot empty the Redis databases of the test");
         }
         let Some(failure) = failure else {
             return;

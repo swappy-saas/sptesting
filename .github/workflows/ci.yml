@@ -40,3 +40,5 @@ jobs:
         run: cargo test --workspace
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          # The embedded Postgres test looks its binaries up through the GitHub API.
+          GITHUB_TOKEN: ${{ github.token }}

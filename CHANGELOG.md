@@ -1,0 +1,37 @@
+# Changelog
+
+## 0.5.0
+
+### Added
+
+- **`s3` namespace**: buckets of named objects (`key`, `body` or `body_base64`,
+  `content_type`). Every test gets its own in-memory `S3Store` filled from the scenario
+  (`ctx.s3()`), readable and writable (`get`, `put`, `delete`, `list` by prefix); clones share
+  their content, so the code under test can write through a clone and the test can assert on
+  it. No S3 SDK dependency: the application implements its own client trait on the store.
+- **`redis` namespace**: databases of named entries (`key`, one of `value`, `hash`, `list`,
+  `set`, optional `ttl`). Tests run against a real Valkey server, one per test process; each
+  database of the scenario is a logical database dedicated to the test, filled before it and
+  emptied after it (`ctx.redis_url("<database>")`). Valkey is downloaded into
+  `target/sptesting/valkey` (official builds on Linux, builds of the new `Valkey binaries`
+  workflow on macOS, checked against their SHA-256), or taken from `SPTESTING_VALKEY_BIN`.
+- **References** `@s3.<bucket>.<object>` and `@redis.<database>.<entry>`: `ctx.id::<String>`,
+  `ctx.try_id` and `#[scenario_ref]` fields of type `String` give the key of the object or
+  entry.
+- **Embedded Postgres**: without `DATABASE_URL`, the tests run on a PostgreSQL 18.7 server
+  (`postgresql_embedded`) whose files are under `target/sptesting/postgres`, without
+  durability (`fsync`, `synchronous_commit`, `full_page_writes` off), started once and shared
+  by the test processes of the target directory. `sptesting::database_url()` and
+  `sptesting::embedded_postgres_url()` expose the URLs.
+- **Helpers** `import 'sptesting.libsonnet'`: `m.pg(table, row, fields)`,
+  `m.s3(bucket, object, key, …)` and `m.redis(database, entry, key, …)` build the namespaces.
+
+### Changed
+
+- The hash of a template only covers the `pg` namespace: changing the `s3` or `redis` data of a
+  scenario rebuilds nothing.
+- `DATABASE_URL` is optional; `ScenarioError::MissingDatabaseUrl` is removed.
+- A `pg` value that references an S3 object or a Redis entry is rejected
+  (`ReferenceError::NotARow`); `ScenarioError::UnsupportedNamespace` and
+  `ReferenceError::UnsupportedNamespace` are removed. `ReferenceError` and the new
+  `StoreError` are exported.

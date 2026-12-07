@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::{RowKey, json_kind, parse_reference};
+use super::{RowKey, json_kind, parse_row_reference};
 use crate::error::{MappingError, Suggestion};
 use crate::relations::{RelationAlias, Relations};
 use crate::schema::{Schema, Table};
@@ -234,7 +234,7 @@ impl<'a> Flattener<'a> {
         let mut target_rows = Vec::with_capacity(targets.len());
         for target in targets {
             let reference = target.as_str().ok_or_else(invalid)?;
-            let (table, key) = parse_reference(reference)
+            let (table, key) = parse_row_reference(reference)
                 .map_err(|error| MappingError::from_reference(error, invalid))?;
             if table != alias.target {
                 return Err(MappingError::AliasTargetMismatch {

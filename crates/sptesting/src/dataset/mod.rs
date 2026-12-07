@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{MappingError, ReferenceError};
-use crate::jsonnet::{PG, RESERVED};
+use crate::jsonnet::{PG, REDIS, S3};
 use crate::relations::Relations;
 use crate::schema::Schema;
 
@@ -96,16 +96,27 @@ impl Dataset {
 
     /// Id of `@pg.<table>.<key>`; `None` if the scenario has no such row.
     pub fn id(&self, reference: &str) -> Result<Option<&IdValue>, ReferenceError> {
-        let (table, key) = parse_reference(reference)?;
+        let (table, key) = parse_row_reference(reference)?;
         Ok(self.ids.get(&RowKey::new(table, key)))
     }
 }
 
-/// Splits `@pg.<table>.<key>` into its table and its key.
+/// What a reference designates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reference<'a> {
+    /// `@pg.<table>.<key>`: a row.
+    Row { table: &'a str, key: &'a str },
+    /// `@s3.<bucket>.<object>`: an S3 object. Bucket names may contain dots, so the text after
+    /// `@s3.` is split against the buckets of the scenario.
+    S3 { path: &'a str },
+    /// `@redis.<database>.<entry>`: a Redis entry.
+    Redis { database: &'a str, entry: &'a str },
+}
+
+/// Parses `@pg.<table>.<key>`, `@s3.<bucket>.<object>` or `@redis.<database>.<entry>`.
 ///
-/// The former form `@<table>.<key>` and the namespaces reserved for later versions are
-/// reported as such, with the form to write instead.
-pub fn parse_reference(value: &str) -> Result<(&str, &str), ReferenceError> {
+/// The former form `@<table>.<key>` is reported as such, with the form to write instead.
+pub fn parse_reference(value: &str) -> Result<Reference<'_>, ReferenceError> {
     let invalid = || ReferenceError::Invalid {
         reference: value.to_owned(),
     };
@@ -114,27 +125,53 @@ pub fn parse_reference(value: &str) -> Result<(&str, &str), ReferenceError> {
     if !is_identifier(namespace) || rest.is_empty() {
         return Err(invalid());
     }
-    if namespace == PG {
-        let (table, key) = rest.split_once('.').ok_or_else(invalid)?;
-        return if is_identifier(table) && !key.is_empty() {
-            Ok((table, key))
-        } else {
-            Err(invalid())
-        };
-    }
-    if RESERVED.contains(&namespace) {
-        return Err(ReferenceError::UnsupportedNamespace {
+    match namespace {
+        PG => {
+            let (table, key) = rest.split_once('.').ok_or_else(invalid)?;
+            if is_identifier(table) && !key.is_empty() {
+                Ok(Reference::Row { table, key })
+            } else {
+                Err(invalid())
+            }
+        }
+        S3 => match rest.split_once('.') {
+            Some((bucket, object)) if !bucket.is_empty() && !object.is_empty() => {
+                Ok(Reference::S3 { path: rest })
+            }
+            _ => Err(invalid()),
+        },
+        REDIS => match rest.split_once('.') {
+            Some((database, entry)) if is_identifier(database) && !entry.is_empty() => {
+                Ok(Reference::Redis { database, entry })
+            }
+            _ => Err(invalid()),
+        },
+        _ => Err(ReferenceError::NotNamespaced {
             reference: value.to_owned(),
-            namespace: namespace.to_owned(),
-        });
+            suggestion: format!("@{PG}.{body}"),
+        }),
     }
-    Err(ReferenceError::NotNamespaced {
-        reference: value.to_owned(),
-        suggestion: format!("@{PG}.{body}"),
-    })
 }
 
-fn is_identifier(text: &str) -> bool {
+/// Table and key of `@pg.<table>.<key>`: the reference of an S3 object or of a Redis entry is
+/// an error, since a row can only reference rows.
+pub fn parse_row_reference(value: &str) -> Result<(&str, &str), ReferenceError> {
+    match parse_reference(value)? {
+        Reference::Row { table, key } => Ok((table, key)),
+        Reference::S3 { .. } => Err(ReferenceError::NotARow {
+            reference: value.to_owned(),
+            namespace: S3,
+            what: "an S3 object",
+        }),
+        Reference::Redis { .. } => Err(ReferenceError::NotARow {
+            reference: value.to_owned(),
+            namespace: REDIS,
+            what: "a Redis entry",
+        }),
+    }
+}
+
+pub(crate) fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars
         .next()

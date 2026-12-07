@@ -645,26 +645,42 @@ fn a_table_at_the_root_of_a_scenario_is_rejected() -> TestResult {
     Ok(())
 }
 
-/// `s3` and `redis` are reserved: a scenario that uses them is rejected, not silently ignored.
-#[test]
-fn reserved_namespaces_are_rejected() -> TestResult {
-    for (content, namespace) in [
-        ("{ pg: {}, s3: { bucket: {} } }", "s3"),
-        ("{ redis: {} }", "redis"),
-    ] {
-        let temp = TempProject::new(&[("reserved", content)])?;
-        let Err(error) = sptesting::Project::from_env(&temp.root) else {
-            panic!("the `{namespace}` namespace must be rejected");
-        };
-        assert!(
-            matches!(&error, ScenarioError::UnsupportedNamespace { namespace: found, .. } if found == namespace),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("does not support yet"),
-            "{error}"
-        );
-    }
+/// The `s3` and `redis` namespaces do not live in Postgres: changing them rebuilds no template,
+/// and a test sees the new objects and entries.
+#[tokio::test]
+async fn changing_s3_or_redis_data_rebuilds_nothing() -> TestResult {
+    let scenario = |body: &str, value: &str| {
+        format!(
+            r#"{{
+  pg: {{ libraries: {{ a: {{ name: 'A' }} }} }},
+  s3: {{ covers: {{ a: {{ key: 'covers/a.txt', body: '{body}' }} }} }},
+  redis: {{ cache: {{ greeting: {{ key: 'greeting', value: '{value}' }} }} }},
+}}"#
+        )
+    };
+    let temp = TempProject::new(&[("stores", &scenario("first", "hello"))])?;
+    let project = temp.open()?;
+    project.prepare(&["stores"]).await?;
+    let template = project.template_database("stores")?;
+
+    temp.write_scenario("stores", &scenario("second", "bonjour"))?;
+    let project = temp.open()?;
+    assert!(project.plan(&["stores"]).await?.is_up_to_date());
+    assert_eq!(project.template_database("stores")?, template);
+    let opened = project
+        .open_scenario("stores", Access::ReadOnly, None)
+        .await?;
+    let cover = opened.s3().get("covers", "covers/a.txt").ok_or("object")?;
+    assert_eq!(cover.body, b"second");
+    let client = redis::Client::open(opened.redis_url("cache"))?;
+    let mut connection = client.get_multiplexed_async_connection().await?;
+    let greeting: String = redis::cmd("GET")
+        .arg("greeting")
+        .query_async(&mut connection)
+        .await?;
+    assert_eq!(greeting, "bonjour");
+    opened.db().close().await;
+    project.purge().await?;
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 # sptesting
 
-Rust tests against a **real Postgres database**, on data **scenarios** written in
-[Jsonnet](https://jsonnet.org/).
+Rust tests against a **real Postgres database**, an **in-memory S3 store** and a **real Redis
+server**, on data **scenarios** written in [Jsonnet](https://jsonnet.org/).
 
 > **Status: work in progress.** The API may change at any time and the crates are not
 > published on crates.io yet.
@@ -22,27 +22,34 @@ data). sptesting addresses both:
   `CREATE DATABASE … TEMPLATE`, which takes milliseconds. Templates are named after the hash of
   their content: only the scenarios that changed (and their descendants) are rebuilt.
 - **Tests run on the real thing.** Real schema, real constraints, real triggers: no mocks.
+- **Nothing to install.** Without `DATABASE_URL`, sptesting runs its own Postgres server under
+  `target/`; Redis is a Valkey server it downloads and starts; S3 is an in-memory store.
 
 ## Requirements
 
-- A Postgres server reachable through `DATABASE_URL`, with a **superuser** connection.
-  sptesting creates its own databases next to the one the URL names (all prefixed with `sptesting_`)
-  and a `NOLOGIN` read-only role, `sptesting_reader`.
+- A Postgres server: either the one of `DATABASE_URL`, with a **superuser** connection, or,
+  when `DATABASE_URL` is not set, the [embedded server](#embedded-postgres) that sptesting runs
+  itself. sptesting creates its own databases next to the one the URL names (all prefixed with
+  `sptesting_`) and a `NOLOGIN` read-only role, `sptesting_reader`.
 - A schema file (for instance the output of `pg_dump --schema-only`).
 - Tests use [sqlx](https://github.com/launchbadge/sqlx) (`PgPool`) and run on
   [tokio](https://tokio.rs/).
+- For scenarios with Redis data: Linux (x86_64, aarch64) or macOS (arm64, x86_64), where
+  sptesting downloads Valkey, or any Unix with a `valkey-server` binary named by
+  `SPTESTING_VALKEY_BIN` (see [Redis](#redis-namespace)).
 
 ## Installation
 
 ```toml
 [dev-dependencies]
-sptesting = "0.4"
+sptesting = "0.5"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 
-`sptesting` 0.2.x to 0.4.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
+`sptesting` 0.2.x to 0.5.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
 sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
-a `pg` namespace (see [Scenario format](#scenario-format)).
+a `pg` namespace (see [Scenario format](#scenario-format)). Version 0.5 adds the `s3` and
+`redis` namespaces and the embedded Postgres server; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -106,7 +113,13 @@ a `pg` namespace (see [Scenario format](#scenario-format)).
    }
    ```
 
-5. Run the tests:
+5. Run the tests, on the embedded Postgres server:
+
+   ```sh
+   cargo test
+   ```
+
+   or on a Postgres server of your own:
 
    ```sh
    DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test
@@ -142,7 +155,12 @@ the `Debug` rendering of the error, so the body can use `?`.
 | --- | --- |
 | `ctx.db()` | the `sqlx::PgPool` connected to the test database |
 | `ctx.id::<T>("@pg.<table>.<key>")` | the id of a scenario row, as `i16`, `i32`, `i64`, `Uuid` or `String`; panics on an unknown reference |
-| `ctx.try_id::<T>("@pg.<table>.<key>")` | same as `ctx.id`, as a `Result` |
+| `ctx.id::<String>("@s3.<bucket>.<object>")` | the key of an S3 object of the scenario |
+| `ctx.id::<String>("@redis.<database>.<entry>")` | the key of a Redis entry of the scenario |
+| `ctx.try_id::<T>(…)` | same as `ctx.id`, as a `Result` |
+| `ctx.s3()` | the in-memory [S3 store](#s3-namespace) of the test (`S3Store`) |
+| `ctx.redis_url("<database>")` | `redis://127.0.0.1:<port>/<db>`, the [Redis database](#redis-namespace) of the test; panics if the scenario has no such database |
+| `ctx.try_redis_url("<database>")` | same as `ctx.redis_url`, as a `Result` |
 | `ctx.today()` | the date given by `today = "…"`, otherwise the real date (UTC) |
 | `ctx.now()` | noon UTC on `today` when it is given, otherwise the real time |
 | `ctx.database()` | the name of the test database |
@@ -155,7 +173,8 @@ sptesting does not impose a clock abstraction: build your own from `ctx.today()`
 
 A test that needs several ids can declare them once in a struct. `#[derive(ScenarioRefs)]`
 resolves each `#[scenario_ref("@pg.<table>.<key>")]` field like `ctx.id` does (the field has the type of
-the id column: `i16`, `i32`, `i64`, `Uuid` or `String`), and `#[scenario]` passes the struct as
+the id column: `i16`, `i32`, `i64`, `Uuid` or `String`; a `String` for the key of
+`@s3.<bucket>.<object>` or `@redis.<database>.<entry>`), and `#[scenario]` passes the struct as
 an optional second argument of the test:
 
 ```rust
@@ -189,9 +208,12 @@ and `redis`. Any other key at the root is an error that names the key and the sc
 scenario tests/scenarios/shelf.jsonnet has the top-level key `authors`: the root of a scenario only holds the namespaces `pg`, `s3` and `redis`; put the tables under `pg: { … }`
 ```
 
-Only `pg` is supported today. `s3` and `redis` are reserved: a scenario that uses either
-fails with an error saying that this version of sptesting does not support it yet. A scenario
-without `pg` is empty.
+- `pg`: tables and rows, loaded into Postgres and cached as templates;
+- `s3`: buckets and objects of the [in-memory S3 store](#s3-namespace) of each test;
+- `redis`: databases and entries of the [Redis databases](#redis-namespace) of each test.
+
+Every namespace is optional. Only `pg` is part of the templates and of their hash: changing the
+`s3` or `redis` data of a scenario rebuilds nothing.
 
 ### `pg` namespace
 
@@ -215,17 +237,17 @@ foreign key columns, but also in text columns and in arrays:
 ```
 
 A reference starts with the namespace of the row it designates. Writing the table without its
-namespace (`'@members.alice'`) is an error that suggests the right form, and so is a reference
-into a namespace that is reserved but not supported yet (`'@s3.<bucket>.<object>'`,
-`'@redis.<database>.<entry>'`):
+namespace (`'@members.alice'`) is an error that suggests the right form:
 
 ```text
 unknown reference "@members.alice": references are namespaced, did you mean "@pg.members.alice"?
-unknown reference "@s3.covers.shelf": namespace "s3" not supported yet
 ```
 
 The same rules apply wherever a reference is written: scenario values, relation aliases,
-`#[scenario_ref("…")]`, `ctx.id` and `ctx.try_id`.
+`#[scenario_ref("…")]`, `ctx.id` and `ctx.try_id`. In tests, `'@s3.<bucket>.<object>'` and
+`'@redis.<database>.<entry>'` give the key of an S3 object or of a Redis entry. A `pg` value
+cannot reference them (the rows would depend on data outside the template): write the key
+itself, for instance `$.s3.covers.earthsea.key` in the same object.
 
 A reference in a foreign key column is checked against the referenced table. Unknown tables,
 columns and rows are reported with a "did you mean …?" suggestion.
@@ -309,6 +331,128 @@ then set by an `UPDATE`. When one of those columns is `NOT NULL`, the table is w
 `session_replication_role = replica` and its foreign keys are checked afterwards: a scenario
 that violates them is rejected.
 
+### `s3` namespace
+
+The `s3` namespace is an object of **buckets**; a bucket is an object of **named objects**. An
+object has a `key`, a body (`body`, text, or `body_base64`, binary) and an optional
+`content_type`:
+
+```jsonnet
+{
+  s3: {
+    covers: {
+      earthsea: { key: 'covers/earthsea.txt', body: 'A Wizard of Earthsea', content_type: 'text/plain' },
+      logo: { key: 'logo.png', body_base64: 'iVBORw0KGgo=' },
+    },
+  },
+}
+```
+
+Every test gets its own `S3Store` (`ctx.s3()`), filled from the scenario: what a test writes is
+invisible to the other tests, read-only tests included. The store can be read and written:
+
+| Method | Does |
+| --- | --- |
+| `get(bucket, key)` | the `S3Object` (`body`, `content_type`) stored under `key`, if any |
+| `put(bucket, key, body, content_type)` | stores an object (the bucket is created if needed) |
+| `delete(bucket, key)` | removes an object; `true` if there was one |
+| `list(bucket, prefix)` | the keys that start with `prefix`, in lexicographic order |
+
+sptesting does not depend on an S3 SDK: the application wraps its S3 calls in a trait of its
+own and implements it on a clone of the store for its tests (clones share the same content),
+then the test asserts on what the code wrote:
+
+```rust
+#[scenario("shelf")]
+async fn exports_the_catalog(ctx: ScenarioContext) {
+    let storage = InMemoryStorage(ctx.s3().clone()); // implements the application's trait
+    export_catalog(ctx.db(), &storage).await;
+    assert_eq!(ctx.s3().list("exports", "catalog/"), ["catalog/books.csv"]);
+}
+```
+
+Two objects of a bucket cannot have the same key. Bucket names may contain dots: a reference
+`@s3.<bucket>.<object>` is matched against the buckets of the scenario.
+
+### `redis` namespace
+
+The `redis` namespace is an object of **databases**; a database is an object of **named
+entries**. An entry has a `key`, exactly one of `value` (a string), `hash` (an object),
+`list` or `set` (lists), and an optional `ttl` in seconds. Values are strings or numbers:
+
+```jsonnet
+{
+  redis: {
+    cache: {
+      greeting: { key: 'greeting', value: 'hello', ttl: 3600 },
+      alice: { key: 'member:alice', hash: { name: 'Alice', visits: 3 } },
+      queue: { key: 'jobs', list: ['first', 'second'] },
+      tags: { key: 'tags', set: ['fiction', 'poetry'] },
+    },
+    sessions: {},   // an empty database
+  },
+}
+```
+
+A test whose scenario has a `redis` namespace runs against a **real Valkey server** (Redis
+compatible): one server per test process, on a free port of `127.0.0.1`, with its files under
+`target/sptesting/valkey/`. Each database of the scenario is a logical database of that server,
+dedicated to the test: filled before the test, emptied (`FLUSHDB`) after it, even when it fails.
+Tests running at the same time never share a database. `ctx.redis_url("cache")` returns its URL
+(`redis://127.0.0.1:<port>/<db>`), for the Redis client of the application.
+
+The server binary is the first of:
+
+1. the `valkey-server` (or `redis-server`) that `SPTESTING_VALKEY_BIN` names;
+2. Valkey 9.2.1, downloaded once into `target/sptesting/valkey/` and checked against its
+   SHA-256: on Linux (x86_64, aarch64), the official builds of
+   [download.valkey.io](https://valkey.io/download/); on macOS (arm64, x86_64), builds attached to
+   the `binaries-valkey-9.2.1` release of this repository by the `Valkey binaries` workflow.
+
+The server stops shortly after the test process exits.
+
+### Helpers: `sptesting.libsonnet`
+
+`import 'sptesting.libsonnet'` (resolved by sptesting, there is no file to copy) gives helpers
+that build each namespace without repeating its structure. Each helper returns a fragment;
+fragments are combined with `+`, and a fragment is merged into a row, object or entry of the
+same name that already exists (for instance in the parent scenario):
+
+```jsonnet
+local m = import 'sptesting.libsonnet';
+
+(import '../library.jsonnet')
++ m.pg('members', 'dora', { library_id: '@pg.libraries.central', first_name: 'Dora' })
++ m.pg('members', 'alice', { email: 'alice@elsewhere.test' })   // updates a row of the parent
++ m.s3('covers', 'earthsea', 'covers/earthsea.txt', body='A Wizard of Earthsea', content_type='text/plain')
++ m.s3('covers', 'logo', 'logo.png', body_base64='iVBORw0KGgo=')
++ m.redis('cache', 'greeting', 'greeting', value='hello', ttl=3600)
++ m.redis('cache', 'alice', 'member:alice', hash={ name: 'Alice' })
+```
+
+| Helper | Builds |
+| --- | --- |
+| `m.pg(table, row, fields={})` | `{ pg+: { [table]+: { [row]+: fields } } }` |
+| `m.s3(bucket, object, key, body=null, body_base64=null, content_type=null)` | an object of the `s3` namespace |
+| `m.redis(database, entry, key, value=null, hash=null, list=null, set=null, ttl=null)` | an entry of the `redis` namespace |
+
+## Embedded Postgres
+
+When `DATABASE_URL` is not set, sptesting uses its own Postgres server (PostgreSQL 18.7, from
+the [`postgresql_embedded`](https://crates.io/crates/postgresql_embedded) crate):
+
+- its binaries are downloaded once and its data lives under `target/sptesting/postgres/`;
+- it runs without durability (`fsync`, `synchronous_commit` and `full_page_writes` off):
+  test data never needs to survive a crash;
+- there is one server per machine and target directory: the first test process installs and
+  starts it under a file lock, the next ones (other test binaries, later `cargo test` runs)
+  reuse it. It keeps running after the tests, like a server in a container; stop it with
+  `target/sptesting/postgres/install/18.7.0/bin/pg_ctl stop -D target/sptesting/postgres/data`
+  (the next test run starts it again), and `cargo clean` removes it with the rest of `target/`.
+
+`sptesting::database_url()` returns the URL the tests use (`DATABASE_URL` or the embedded
+server), and `sptesting::embedded_postgres_url()` the URL of the embedded server.
+
 ## Read-only vs `mut`
 
 By default a test is **read-only**: all the read-only tests of a scenario share a single copy,
@@ -321,7 +465,7 @@ at the end of the test, even when it panics or returns an error.
 ## Template tree and shared cache
 
 Every scenario is a node of a tree whose root is the schema alone. A node's hash covers the
-schema, the relations, the evaluated scenario and its ancestors, but not the name of the
+schema, the relations, the evaluated `pg` namespace and its ancestors, but not the name of the
 scenario: renaming or moving a scenario without changing what it evaluates to rebuilds nothing,
 and two scenarios with the same content under the same parent share one template and one read
 copy. Databases are named after the hash:
@@ -371,6 +515,8 @@ because the current project no longer uses it: another checkout may still need i
 - Read-only tests switch role with `SET ROLE`: a test that runs `RESET ROLE` gets the
   privileges of the `DATABASE_URL` user back.
 - `DATABASE_URL` must be a superuser (databases, role, `session_replication_role`).
+- Redis scenarios need a Unix system (the Valkey server is supervised by `sh`); prebuilt
+  binaries are downloaded for Linux and macOS only.
 
 ## Development
 
@@ -380,7 +526,7 @@ The workspace has two crates: `crates/sptesting` (the library) and
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test --workspace
+cargo test --workspace   # embedded Postgres, or DATABASE_URL=… for a server of your own
 ```
 
 Clippy denies `unwrap` and `expect` everywhere, tests included. See [AGENTS.md](AGENTS.md) for

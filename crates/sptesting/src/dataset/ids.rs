@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::flatten::Fields;
 use super::values::{derived_uuid, digest, digest_u64, literal_text};
-use super::{IdValue, RowKey, parse_reference};
+use super::{IdValue, RowKey, parse_row_reference};
 use crate::error::{MappingError, Suggestion};
 use crate::schema::{ColumnKind, ScalarType, Schema, Table};
 
@@ -45,7 +45,7 @@ pub(super) fn assign_ids(
         for (row_key, fields) in table_rows {
             match fields.get(&primary_key.name) {
                 Some(Value::String(text)) if text.starts_with('@') => {
-                    let target = parse_reference(text)
+                    let target = parse_row_reference(text)
                         .map(|(target_table, target_key)| RowKey::new(target_table, target_key))
                         .map_err(|error| {
                             MappingError::from_reference(error, || {

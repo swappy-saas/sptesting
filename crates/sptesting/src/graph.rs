@@ -2,12 +2,14 @@
 //!
 //! `scenarios/library.jsonnet` is a root (its parent is the T0 template = schema only);
 //! `scenarios/library/arrival.jsonnet` has `scenarios/library.jsonnet` as its parent. A node's hash
-//! is `sha256(hash(parent) + evaluated scenario JSON, keys sorted)`: the id (the path of the file) is
+//! is `sha256(hash(parent) + evaluated `pg` namespace JSON, keys sorted)`: the id (the path of the file) is
 //! not part of it, so renaming or moving a scenario whose content does not change rebuilds
 //! nothing, and two scenarios with the same content under the same parent share their template.
 //! Any change that alters
 //! the rows of a scenario, whether in its own file or in a file it imports (`.libsonnet`, parent
-//! scenario…), changes its hash and that of all its descendants, and only theirs.
+//! scenario…), changes its hash and that of all its descendants, and only theirs. The `s3` and
+//! `redis` namespaces do not live in Postgres: they are not part of the hash, and changing them
+//! rebuilds nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -33,7 +35,7 @@ const FORMAT_VERSION: &str = "sptesting/2";
 pub struct ScenarioFile {
     pub id: String,
     pub path: PathBuf,
-    /// Evaluated scenario JSON, keys sorted (see [`canonical_json`]).
+    /// Evaluated `pg` namespace of the scenario, keys sorted (see [`canonical_json`]).
     pub content: Vec<u8>,
 }
 
@@ -282,7 +284,7 @@ fn collect_scenario_files(
                 .collect::<Vec<_>>()
                 .join("/");
             files.push(ScenarioFile {
-                content: canonical_json(&evaluate_scenario(&path)?).into_bytes(),
+                content: canonical_json(&evaluate_scenario(&path)?.pg).into_bytes(),
                 id,
                 path,
             });

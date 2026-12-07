@@ -1,9 +1,11 @@
 //! In-process evaluation of Jsonnet files (jrsonnet).
 
+use std::any::Any;
 use std::path::Path;
 
+use jrsonnet_evaluator::parser::{SourceFifo, SourcePath};
 use jrsonnet_evaluator::trace::PathResolver;
-use jrsonnet_evaluator::{FileImportResolver, State};
+use jrsonnet_evaluator::{FileImportResolver, IBytes, ImportResolver, State};
 use serde_json::Value;
 
 use crate::dataset::json_kind;
@@ -11,17 +13,77 @@ use crate::error::{Result, ScenarioError};
 
 /// Namespace of a scenario that describes Postgres rows.
 pub(crate) const PG: &str = "pg";
-/// Namespaces reserved for later versions.
-pub(crate) const RESERVED: [&str; 2] = ["s3", "redis"];
+/// Namespace of a scenario that describes the objects of in-memory S3 buckets.
+pub(crate) const S3: &str = "s3";
+/// Namespace of a scenario that describes the entries of Redis databases.
+pub(crate) const REDIS: &str = "redis";
 
-/// Evaluates `path` (`import`s are resolved relative to the file) and returns its JSON.
+/// Name under which scenarios import the helpers shipped with sptesting.
+pub(crate) const HELPERS_IMPORT: &str = "sptesting.libsonnet";
+
+/// Helpers that build the namespaces of a scenario (see `README.md`).
+const HELPERS: &str = include_str!("sptesting.libsonnet");
+
+/// A scenario file, split by namespace.
+#[derive(Debug, Clone)]
+pub struct EvaluatedScenario {
+    /// Tables of the `pg` namespace (an empty object when the scenario has none).
+    pub pg: Value,
+    pub s3: Option<Value>,
+    pub redis: Option<Value>,
+}
+
+/// Resolves `import 'sptesting.libsonnet'` to the helpers of sptesting, and any other import
+/// relative to the importing file.
+struct ScenarioImports(FileImportResolver);
+
+impl jrsonnet_gcmodule::Trace for ScenarioImports {
+    fn is_type_tracked() -> bool {
+        false
+    }
+}
+
+impl ImportResolver for ScenarioImports {
+    fn resolve_from(
+        &self,
+        from: &SourcePath,
+        path: &str,
+    ) -> jrsonnet_evaluator::Result<SourcePath> {
+        if path == HELPERS_IMPORT {
+            return Ok(SourcePath::new(SourceFifo(
+                HELPERS_IMPORT.to_owned(),
+                IBytes::from(HELPERS.as_bytes()),
+            )));
+        }
+        self.0.resolve_from(from, path)
+    }
+
+    fn resolve(&self, path: &Path) -> jrsonnet_evaluator::Result<SourcePath> {
+        self.0.resolve(path)
+    }
+
+    fn load_file_contents(&self, resolved: &SourcePath) -> jrsonnet_evaluator::Result<Vec<u8>> {
+        self.0.load_file_contents(resolved)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Evaluates `path` (`import`s are resolved relative to the file, and `sptesting.libsonnet` is
+/// the helpers of sptesting) and returns its JSON.
 pub fn evaluate_file(path: &Path) -> Result<Value> {
     let absolute = path.canonicalize().map_err(|source| ScenarioError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let mut builder = State::builder();
-    builder.import_resolver(FileImportResolver::new(Vec::new()));
+    builder.import_resolver(ScenarioImports(FileImportResolver::new(Vec::new())));
     builder.context_initializer(jrsonnet_stdlib::ContextInitializer::new(
         PathResolver::Absolute,
     ));
@@ -38,11 +100,11 @@ pub fn evaluate_file(path: &Path) -> Result<Value> {
     })
 }
 
-/// Evaluates the scenario file `path` and returns the content of its `pg` namespace (an
-/// empty object when the scenario has none).
+/// Evaluates the scenario file `path` and splits it by namespace.
 ///
-/// The root of a scenario is an object whose only keys are `pg`, `s3` and `redis`.
-pub fn evaluate_scenario(path: &Path) -> Result<Value> {
+/// The root of a scenario is an object whose only keys are `pg`, `s3` and `redis`; `pg` must be
+/// an object (the `s3` and `redis` namespaces are checked by [`crate::stores::Stores::parse`]).
+pub fn evaluate_scenario(path: &Path) -> Result<EvaluatedScenario> {
     let value = evaluate_file(path)?;
     let Value::Object(mut root) = value else {
         return Err(ScenarioError::ScenarioRootNotObject {
@@ -52,25 +114,26 @@ pub fn evaluate_scenario(path: &Path) -> Result<Value> {
     };
     if let Some(key) = root
         .keys()
-        .find(|key| *key != PG && !RESERVED.contains(&key.as_str()))
+        .find(|key| ![PG, S3, REDIS].contains(&key.as_str()))
     {
         return Err(ScenarioError::UnknownNamespace {
             path: path.to_path_buf(),
             key: key.clone(),
         });
     }
-    if let Some(namespace) = RESERVED.iter().find(|name| root.contains_key(**name)) {
-        return Err(ScenarioError::UnsupportedNamespace {
-            path: path.to_path_buf(),
-            namespace: (*namespace).to_owned(),
-        });
-    }
-    match root.remove(PG) {
-        None => Ok(Value::Object(serde_json::Map::new())),
-        Some(pg @ Value::Object(_)) => Ok(pg),
-        Some(other) => Err(ScenarioError::PgNotObject {
-            path: path.to_path_buf(),
-            kind: json_kind(&other),
-        }),
-    }
+    let pg = match root.remove(PG) {
+        None => Value::Object(serde_json::Map::new()),
+        Some(pg @ Value::Object(_)) => pg,
+        Some(other) => {
+            return Err(ScenarioError::PgNotObject {
+                path: path.to_path_buf(),
+                kind: json_kind(&other),
+            });
+        }
+    };
+    Ok(EvaluatedScenario {
+        pg,
+        s3: root.remove(S3),
+        redis: root.remove(REDIS),
+    })
 }
