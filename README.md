@@ -12,7 +12,8 @@ Tests that talk to Postgres usually pay twice: once to write the fixtures (long 
 scripts that break whenever the schema changes), and once at run time (every test rebuilds its
 data). sptesting addresses both:
 
-- **Scenarios are data, not SQL.** A scenario is a Jsonnet object of tables and rows. Rows are
+- **Scenarios are data, not SQL.** A scenario is a Jsonnet object whose `postgres` namespace
+  holds tables and rows. Rows are
   named, reference each other with `'@table.key'`, can be nested under their parent, and only
   need the columns the test cares about: required columns get generated values. Scenarios
   inherit from each other through their folder layout.
@@ -35,12 +36,13 @@ data). sptesting addresses both:
 
 ```toml
 [dev-dependencies]
-sptesting = "0.2"
+sptesting = "0.3"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 
-`sptesting` 0.2.x requires sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`); sptesting 0.1.x
-requires sqlx 0.8.
+`sptesting` 0.2.x and 0.3.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
+sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
+a `postgres` namespace (see [Scenario format](#scenario-format)).
 
 ## Quick start
 
@@ -74,11 +76,13 @@ requires sqlx 0.8.
 
    ```jsonnet
    {
-     authors: {
-       ursula: { name: 'Ursula' },
-     },
-     books: {
-       earthsea: { author_id: '@authors.ursula', title: 'A Wizard of Earthsea' },
+     postgres: {
+       authors: {
+         ursula: { name: 'Ursula' },
+       },
+       books: {
+         earthsea: { author_id: '@authors.ursula', title: 'A Wizard of Earthsea' },
+       },
      },
    }
    ```
@@ -175,9 +179,22 @@ identifier, and on a derive whose field lacks `#[scenario_ref("…")]`.
 
 ## Scenario format
 
-A scenario file must evaluate to an object whose keys are tables of the `public` schema. Each
+A scenario file must evaluate to an object whose only keys are the namespaces `postgres`, `s3`
+and `redis`. Any other key at the root is an error that names the key and the scenario file:
+
+```text
+scenario tests/scenarios/shelf.jsonnet has the top-level key `authors`: the root of a scenario only holds the namespaces `postgres`, `s3` and `redis`; put the tables under `postgres: { … }`
+```
+
+Only `postgres` is supported today. `s3` and `redis` are reserved: a scenario that uses either
+fails with an error saying that this version of sptesting does not support it yet. A scenario
+without `postgres` is empty.
+
+### Postgres namespace
+
+The `postgres` namespace is an object whose keys are tables of the `public` schema. Each
 table is an object of **named rows**: the key of a row (`ursula`) is its name in the scenario,
-never stored in the database.
+never stored in the database. The rest of this section describes the content of `postgres`.
 
 ### References
 
@@ -186,8 +203,10 @@ foreign key columns, but also in text columns and in arrays:
 
 ```jsonnet
 {
-  audit_events: {
-    created: { target: '@members.alice', member_ids: ['@members.alice', '@members.claire'] },
+  postgres: {
+    audit_events: {
+      created: { target: '@members.alice', member_ids: ['@members.alice', '@members.claire'] },
+    },
   },
 }
 ```
@@ -208,11 +227,13 @@ either as a list (anonymous rows) or as an object (named rows, which can be refe
 
 ```jsonnet
 {
-  members: {
-    alice: {
-      first_name: 'Alice',
-      subscriptions: [{ start_date: '2026-01-01' }],          // anonymous rows
-      'loans.lender_id': { first_loan: { day: '2026-03-02' } }, // named rows, explicit column
+  postgres: {
+    members: {
+      alice: {
+        first_name: 'Alice',
+        subscriptions: [{ start_date: '2026-01-01' }],          // anonymous rows
+        'loans.lender_id': { first_loan: { day: '2026-03-02' } }, // named rows, explicit column
+      },
     },
   },
 }
@@ -250,11 +271,13 @@ parent and extends it with Jsonnet:
 
 ```jsonnet
 (import '../library.jsonnet') + {
-  members+: {
-    bruno: { first_name: 'Bruno' },
-    alice+: { email: 'alice@elsewhere.test' },  // update a row of the parent
+  postgres+: {
+    members+: {
+      bruno: { first_name: 'Bruno' },
+      alice+: { email: 'alice@elsewhere.test' },  // update a row of the parent
+    },
+    audit_events: {},                              // delete all rows of a table
   },
-  audit_events: {},                              // delete all rows of a table
 }
 ```
 

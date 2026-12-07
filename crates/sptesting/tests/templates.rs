@@ -18,17 +18,25 @@ use common::{BoxResult, TempProject, age_usage, connect_admin, exists, unique_ta
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const T1: &str = r#"{
-  libraries: { a: { name: 'A' } },
-  members: { u1: { library_id: '@libraries.a', first_name: 'U1' } },
+  postgres: {
+    libraries: { a: { name: 'A' } },
+    members: { u1: { library_id: '@libraries.a', first_name: 'U1' } },
+  },
 }"#;
 const T2: &str = r#"(import '../t1.jsonnet') + {
-  members+: { u2: { library_id: '@libraries.a', first_name: 'U2' } },
+  postgres+: {
+    members+: { u2: { library_id: '@libraries.a', first_name: 'U2' } },
+  },
 }"#;
 const T3: &str = r#"(import '../t1.jsonnet') + {
-  libraries+: { b: { name: 'B' } },
+  postgres+: {
+    libraries+: { b: { name: 'B' } },
+  },
 }"#;
 const T4: &str = r#"(import '../t2.jsonnet') + {
-  loans: { s: { lender_id: '@members.u1', borrower_id: '@members.u2', day: '2026-01-05' } },
+  postgres+: {
+    loans: { s: { lender_id: '@members.u1', borrower_id: '@members.u2', day: '2026-01-05' } },
+  },
 }"#;
 
 fn tree() -> BoxResult<TempProject> {
@@ -70,9 +78,11 @@ async fn tree_is_built_in_order_and_only_the_changed_subtree_is_rebuilt() -> Tes
     temp.write_scenario(
         "t1/t2",
         r#"(import '../t1.jsonnet') + {
-  members+: {
-    u2: { library_id: '@libraries.a', first_name: 'U2' },
-    u3: { library_id: '@libraries.a', first_name: 'U3' },
+  postgres+: {
+    members+: {
+      u2: { library_id: '@libraries.a', first_name: 'U2' },
+      u3: { library_id: '@libraries.a', first_name: 'U3' },
+    },
   },
 }"#,
     )?;
@@ -114,7 +124,7 @@ async fn changing_an_imported_file_rebuilds_the_scenario_and_its_descendants() -
         (
             "t1/t2",
             r#"local m = import '../templates.libsonnet';
-(import '../t1.jsonnet') + { members+: { u2: m.member('U2') } }"#,
+(import '../t1.jsonnet') + { postgres+: { members+: { u2: m.member('U2') } } }"#,
         ),
         ("t1/t2/t4", T4),
         ("t1/t3", T3),
@@ -172,9 +182,11 @@ async fn triggers_run_when_a_self_referencing_table_is_loaded() -> TestResult {
     let temp = TempProject::new(&[(
         "categories",
         r#"{
-  categories: {
-    arts: { name: 'Arts' },
-    music: { name: 'Music', parent_id: '@categories.arts' },
+  postgres: {
+    categories: {
+      arts: { name: 'Arts' },
+      music: { name: 'Music', parent_id: '@categories.arts' },
+    },
   },
 }"#,
     )])?;
@@ -210,15 +222,19 @@ async fn a_cycle_closed_by_a_not_null_key_is_loaded_then_checked() -> TestResult
         (
             "shelf",
             r#"{
-  authors: { alice: { name: 'Alice', favorite_book_id: '@books.window' } },
-  books: { window: { title: 'Window', author_id: '@authors.alice' } },
+  postgres: {
+    authors: { alice: { name: 'Alice', favorite_book_id: '@books.window' } },
+    books: { window: { title: 'Window', author_id: '@authors.alice' } },
+  },
 }"#,
         ),
         (
             "orphan",
             r#"{
-  authors: { bob: { name: 'Bob' } },
-  books: { hallway: { title: 'Hallway', author_id: 999999 } },
+  postgres: {
+    authors: { bob: { name: 'Bob' } },
+    books: { hallway: { title: 'Hallway', author_id: 999999 } },
+  },
 }"#,
         ),
     ])?;
@@ -413,10 +429,12 @@ async fn ids_are_stable_when_a_row_is_added_to_the_parent() -> TestResult {
     temp.write_scenario(
         "t1",
         r#"{
-  libraries: { a: { name: 'A' }, aa: { name: 'AA' } },
-  members: {
-    a0: { library_id: '@libraries.aa', first_name: 'A0' },
-    u1: { library_id: '@libraries.a', first_name: 'U1' },
+  postgres: {
+    libraries: { a: { name: 'A' }, aa: { name: 'AA' } },
+    members: {
+      a0: { library_id: '@libraries.aa', first_name: 'A0' },
+      u1: { library_id: '@libraries.a', first_name: 'U1' },
+    },
   },
 }"#,
     )?;
@@ -545,7 +563,10 @@ async fn mut_copy_is_writable_and_dropped_even_after_a_panic() -> TestResult {
 
 #[tokio::test]
 async fn mapping_errors_name_the_scenario() -> TestResult {
-    let temp = TempProject::new(&[("bad", "{ members: { u: { frist_name: 'X' } } }")])?;
+    let temp = TempProject::new(&[(
+        "bad",
+        "{ postgres: { members: { u: { frist_name: 'X' } } } }",
+    )])?;
     let project = temp.open()?;
     let Err(error) = project.prepare(&["bad"]).await else {
         panic!("an invalid scenario must be rejected");
@@ -554,6 +575,67 @@ async fn mapping_errors_name_the_scenario() -> TestResult {
     assert!(message.contains("scenario `bad`"), "{message}");
     assert!(message.contains("did you mean `first_name`"), "{message}");
     project.purge().await?;
+    Ok(())
+}
+
+/// A key at the root that is not a namespace (the former flat format) is rejected when the
+/// project is opened, with the key and the path of the scenario.
+#[test]
+fn a_table_at_the_root_of_a_scenario_is_rejected() -> TestResult {
+    let temp = TempProject::new(&[("flat", "{ members: { u: { first_name: 'X' } } }")])?;
+    let Err(error) = sptesting::Project::from_env(&temp.root) else {
+        panic!("a scenario in the flat format must be rejected");
+    };
+    assert!(
+        matches!(&error, ScenarioError::UnknownNamespace { key, .. } if key == "members"),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("flat.jsonnet"), "{message}");
+    assert!(message.contains("`members`"), "{message}");
+    Ok(())
+}
+
+/// `s3` and `redis` are reserved: a scenario that uses them is rejected, not silently ignored.
+#[test]
+fn reserved_namespaces_are_rejected() -> TestResult {
+    for (content, namespace) in [
+        ("{ postgres: {}, s3: { bucket: {} } }", "s3"),
+        ("{ redis: {} }", "redis"),
+    ] {
+        let temp = TempProject::new(&[("reserved", content)])?;
+        let Err(error) = sptesting::Project::from_env(&temp.root) else {
+            panic!("the `{namespace}` namespace must be rejected");
+        };
+        assert!(
+            matches!(&error, ScenarioError::UnsupportedNamespace { namespace: found, .. } if found == namespace),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("does not support yet"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+/// A scenario without `postgres` is an empty scenario; a `postgres` that is not an object is
+/// rejected.
+#[tokio::test]
+async fn the_postgres_namespace_is_optional_but_must_be_an_object() -> TestResult {
+    let temp = TempProject::new(&[("empty", "{}")])?;
+    let project = temp.open()?;
+    project.prepare(&["empty"]).await?;
+    project.purge().await?;
+
+    let temp = TempProject::new(&[("list", "{ postgres: [] }")])?;
+    let Err(error) = sptesting::Project::from_env(&temp.root) else {
+        panic!("a `postgres` list must be rejected");
+    };
+    assert!(
+        matches!(error, ScenarioError::PostgresNotObject { .. }),
+        "{error}"
+    );
     Ok(())
 }
 

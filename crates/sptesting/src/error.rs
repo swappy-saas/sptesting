@@ -233,6 +233,18 @@ pub enum ScenarioError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("scenario {path} must evaluate to an object, not {kind}")]
+    ScenarioRootNotObject { path: PathBuf, kind: &'static str },
+    #[error(
+        "scenario {path} has the top-level key `{key}`: the root of a scenario only holds the namespaces `postgres`, `s3` and `redis`; put the tables under `postgres: {{ … }}`"
+    )]
+    UnknownNamespace { path: PathBuf, key: String },
+    #[error(
+        "scenario {path} uses the `{namespace}` namespace, which this version of sptesting does not support yet"
+    )]
+    UnsupportedNamespace { path: PathBuf, namespace: String },
+    #[error("the `postgres` namespace of scenario {path} must be an object of tables, not {kind}")]
+    PostgresNotObject { path: PathBuf, kind: &'static str },
     #[error("the introspected schema of the root template is missing: prepare a scenario first")]
     MissingSchemaCache,
     #[error("cannot serialize the introspected schema: {0}")]

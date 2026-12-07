@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Config, read_file};
 use crate::error::{Result, ScenarioError, Suggestion};
-use crate::jsonnet::evaluate_file;
+use crate::jsonnet::evaluate_scenario;
 
 /// Label of the root template (schema only) in plans and database comments.
 pub const SCHEMA_LABEL: &str = "<schema>";
@@ -281,7 +281,7 @@ fn collect_scenario_files(
                 .collect::<Vec<_>>()
                 .join("/");
             files.push(ScenarioFile {
-                content: canonical_json(&evaluate_file(&path)?).into_bytes(),
+                content: canonical_json(&evaluate_scenario(&path)?).into_bytes(),
                 id,
                 path,
             });
