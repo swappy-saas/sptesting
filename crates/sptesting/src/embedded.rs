@@ -225,7 +225,14 @@ pub(crate) async fn download(url: &str) -> Result<Vec<u8>> {
         url: url.to_owned(),
         message: error.to_string(),
     };
-    let response = reqwest::get(url)
+    // Some servers (download.valkey.io) refuse requests without a user agent.
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("sptesting/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(failed)?;
+    let response = client
+        .get(url)
+        .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(failed)?;
