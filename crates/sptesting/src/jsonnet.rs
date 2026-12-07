@@ -10,9 +10,9 @@ use crate::dataset::json_kind;
 use crate::error::{Result, ScenarioError};
 
 /// Namespace of a scenario that describes Postgres rows.
-const POSTGRES: &str = "postgres";
+pub(crate) const PG: &str = "pg";
 /// Namespaces reserved for later versions.
-const RESERVED: [&str; 2] = ["s3", "redis"];
+pub(crate) const RESERVED: [&str; 2] = ["s3", "redis"];
 
 /// Evaluates `path` (`import`s are resolved relative to the file) and returns its JSON.
 pub fn evaluate_file(path: &Path) -> Result<Value> {
@@ -38,10 +38,10 @@ pub fn evaluate_file(path: &Path) -> Result<Value> {
     })
 }
 
-/// Evaluates the scenario file `path` and returns the content of its `postgres` namespace (an
+/// Evaluates the scenario file `path` and returns the content of its `pg` namespace (an
 /// empty object when the scenario has none).
 ///
-/// The root of a scenario is an object whose only keys are `postgres`, `s3` and `redis`.
+/// The root of a scenario is an object whose only keys are `pg`, `s3` and `redis`.
 pub fn evaluate_scenario(path: &Path) -> Result<Value> {
     let value = evaluate_file(path)?;
     let Value::Object(mut root) = value else {
@@ -52,7 +52,7 @@ pub fn evaluate_scenario(path: &Path) -> Result<Value> {
     };
     if let Some(key) = root
         .keys()
-        .find(|key| *key != POSTGRES && !RESERVED.contains(&key.as_str()))
+        .find(|key| *key != PG && !RESERVED.contains(&key.as_str()))
     {
         return Err(ScenarioError::UnknownNamespace {
             path: path.to_path_buf(),
@@ -65,10 +65,10 @@ pub fn evaluate_scenario(path: &Path) -> Result<Value> {
             namespace: (*namespace).to_owned(),
         });
     }
-    match root.remove(POSTGRES) {
+    match root.remove(PG) {
         None => Ok(Value::Object(serde_json::Map::new())),
-        Some(postgres @ Value::Object(_)) => Ok(postgres),
-        Some(other) => Err(ScenarioError::PostgresNotObject {
+        Some(pg @ Value::Object(_)) => Ok(pg),
+        Some(other) => Err(ScenarioError::PgNotObject {
             path: path.to_path_buf(),
             kind: json_kind(&other),
         }),

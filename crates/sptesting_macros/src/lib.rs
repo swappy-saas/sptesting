@@ -273,7 +273,7 @@ fn expand(args: ScenarioArgs, function: ItemFn) -> syn::Result<proc_macro2::Toke
 }
 
 /// Implements `sptesting::ScenarioRefs` for a struct with named fields, each carrying
-/// `#[scenario_ref("@table.key")]`: the ids of the scenario rows a `#[scenario]` test needs,
+/// `#[scenario_ref("@pg.<table>.<key>")]`: the ids of the scenario rows a `#[scenario]` test needs,
 /// loaded in one go and passed as its second argument.
 ///
 /// A field has the type of the id column of its row (`i16`, `i32`, `i64`, `Uuid`, `String`: any
@@ -283,9 +283,9 @@ fn expand(args: ScenarioArgs, function: ItemFn) -> syn::Result<proc_macro2::Toke
 /// ```ignore
 /// #[derive(ScenarioRefs)]
 /// struct Ids {
-///     #[scenario_ref("@members.alice")]
+///     #[scenario_ref("@pg.members.alice")]
 ///     alice: i32,
-///     #[scenario_ref("@roles.borrower")]
+///     #[scenario_ref("@pg.roles.borrower")]
 ///     borrower: Uuid,
 /// }
 ///
@@ -330,7 +330,7 @@ fn expand_refs(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let Some(attribute) = references.next() else {
             return Err(Error::new(
                 field.span(),
-                "missing `#[scenario_ref(\"@table.key\")]` on this field",
+                "missing `#[scenario_ref(\"@pg.<table>.<key>\")]` on this field",
             ));
         };
         if let Some(duplicate) = references.next() {

@@ -1,5 +1,5 @@
 (import '../library.jsonnet') + {
-  postgres+: {
+  pg+: {
     members+: {
       alice+: { email: 'alice@elsewhere.test' },
     },

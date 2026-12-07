@@ -10,7 +10,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[scenario("library")]
 async fn scenario_rows_are_loaded_with_their_types(ctx: ScenarioContext) -> TestResult {
-    let alice: i32 = ctx.id("@members.alice");
+    let alice: i32 = ctx.id("@pg.members.alice");
     let row = sqlx::query(
         "SELECT first_name, upper_name, email, kind::text AS kind, birth_date, tags, settings, mentor_id, section_id
          FROM members WHERE id = $1",
@@ -32,19 +32,19 @@ async fn scenario_rows_are_loaded_with_their_types(ctx: ScenarioContext) -> Test
     );
     assert_eq!(
         row.get::<Option<i32>, _>("mentor_id"),
-        Some(ctx.id::<i32>("@members.claire"))
+        Some(ctx.id::<i32>("@pg.members.claire"))
     );
     assert_eq!(
         row.get::<Option<i32>, _>("section_id"),
-        Some(ctx.id::<i32>("@sections.fiction"))
+        Some(ctx.id::<i32>("@pg.sections.fiction"))
     );
 
     // The sections <-> members cycle is loaded.
     let head: Option<i32> = sqlx::query_scalar("SELECT head_member_id FROM sections WHERE id = $1")
-        .bind(ctx.id::<i32>("@sections.fiction"))
+        .bind(ctx.id::<i32>("@pg.sections.fiction"))
         .fetch_one(ctx.db())
         .await?;
-    assert_eq!(head, Some(ctx.id::<i32>("@members.claire")));
+    assert_eq!(head, Some(ctx.id::<i32>("@pg.members.claire")));
 
     // Child rows (subscription) and numeric default.
     let (fee, pickup_time): (String, Option<NaiveTime>) = sqlx::query_as(
@@ -65,19 +65,19 @@ async fn scenario_rows_are_loaded_with_their_types(ctx: ScenarioContext) -> Test
             .fetch_one(ctx.db())
             .await?;
     assert_eq!(target, alice.to_string());
-    assert_eq!(member_ids, [alice, ctx.id::<i32>("@members.claire")]);
+    assert_eq!(member_ids, [alice, ctx.id::<i32>("@pg.members.claire")]);
     Ok(())
 }
 
 #[scenario("library")]
 async fn relation_alias_rows_link_members_to_roles(ctx: ScenarioContext) -> TestResult {
-    let role: Uuid = ctx.id("@roles.borrower");
+    let role: Uuid = ctx.id("@pg.roles.borrower");
     let roles: Vec<Uuid> = sqlx::query_scalar(
         "SELECT lcr.role_id FROM library_cards lc
          JOIN library_card_roles lcr ON lcr.library_card_id = lc.id
          WHERE lc.member_id = $1",
     )
-    .bind(ctx.id::<i32>("@members.alice"))
+    .bind(ctx.id::<i32>("@pg.members.alice"))
     .fetch_all(ctx.db())
     .await?;
     assert_eq!(roles, [role]);
@@ -102,8 +102,8 @@ async fn child_scenario_adds_rows_and_today_is_frozen(ctx: ScenarioContext) -> T
     let borrower: i32 = sqlx::query_scalar("SELECT borrower_id FROM loans")
         .fetch_one(ctx.db())
         .await?;
-    assert_eq!(borrower, ctx.id::<i32>("@members.bruno"));
-    let bruno_subscription: i64 = ctx.id("@subscriptions.bruno_trial");
+    assert_eq!(borrower, ctx.id::<i32>("@pg.members.bruno"));
+    let bruno_subscription: i64 = ctx.id("@pg.subscriptions.bruno_trial");
     let end: Option<NaiveDate> =
         sqlx::query_scalar("SELECT end_date FROM subscriptions WHERE id = $1")
             .bind(bruno_subscription)
@@ -116,7 +116,7 @@ async fn child_scenario_adds_rows_and_today_is_frozen(ctx: ScenarioContext) -> T
 #[scenario("library/departure")]
 async fn child_scenario_updates_and_deletes_parent_rows(ctx: ScenarioContext) -> TestResult {
     let email: Option<String> = sqlx::query_scalar("SELECT email FROM members WHERE id = $1")
-        .bind(ctx.id::<i32>("@members.alice"))
+        .bind(ctx.id::<i32>("@pg.members.alice"))
         .fetch_one(ctx.db())
         .await?;
     assert_eq!(email.as_deref(), Some("alice@elsewhere.test"));
@@ -129,7 +129,7 @@ async fn child_scenario_updates_and_deletes_parent_rows(ctx: ScenarioContext) ->
 
 #[scenario("library", mut)]
 async fn mut_scenario_accepts_writes(ctx: ScenarioContext) -> TestResult {
-    let library_id: i32 = ctx.id("@libraries.central");
+    let library_id: i32 = ctx.id("@pg.libraries.central");
     let id: i32 = sqlx::query_scalar(
         "INSERT INTO members (library_id, first_name) VALUES ($1, 'New') RETURNING id",
     )
@@ -138,11 +138,11 @@ async fn mut_scenario_accepts_writes(ctx: ScenarioContext) -> TestResult {
     .await?;
     assert!(
         id > ctx
-            .id::<i32>("@members.alice")
-            .max(ctx.id::<i32>("@members.claire"))
+            .id::<i32>("@pg.members.alice")
+            .max(ctx.id::<i32>("@pg.members.claire"))
     );
     sqlx::query("UPDATE members SET first_name = 'Changed' WHERE id = $1")
-        .bind(ctx.id::<i32>("@members.alice"))
+        .bind(ctx.id::<i32>("@pg.members.alice"))
         .execute(ctx.db())
         .await?;
     Ok(())
@@ -180,8 +180,8 @@ async fn multi_thread_flavor_allows_block_in_place(ctx: ScenarioContext) -> Test
         tokio::runtime::Handle::current().runtime_flavor(),
         tokio::runtime::RuntimeFlavor::MultiThread
     );
-    let doubled = tokio::task::block_in_place(|| ctx.id::<i32>("@libraries.central") * 2);
-    assert_eq!(doubled, ctx.id::<i32>("@libraries.central") * 2);
+    let doubled = tokio::task::block_in_place(|| ctx.id::<i32>("@pg.libraries.central") * 2);
+    assert_eq!(doubled, ctx.id::<i32>("@pg.libraries.central") * 2);
     Ok(())
 }
 
@@ -203,21 +203,21 @@ async fn worker_threads_is_forwarded_to_the_runtime(ctx: ScenarioContext) -> Tes
 
 #[derive(ScenarioRefs)]
 struct LibraryIds {
-    #[scenario_ref("@members.alice")]
+    #[scenario_ref("@pg.members.alice")]
     alice: i32,
-    #[scenario_ref("@roles.borrower")]
+    #[scenario_ref("@pg.roles.borrower")]
     borrower: Uuid,
-    #[scenario_ref("@libraries.central")]
+    #[scenario_ref("@pg.libraries.central")]
     central_text: String,
 }
 
 #[scenario("library", mut)]
 async fn refs_are_passed_as_second_argument(ctx: ScenarioContext, ids: LibraryIds) -> TestResult {
-    assert_eq!(ids.alice, ctx.id::<i32>("@members.alice"));
-    assert_eq!(ids.borrower, ctx.id::<Uuid>("@roles.borrower"));
+    assert_eq!(ids.alice, ctx.id::<i32>("@pg.members.alice"));
+    assert_eq!(ids.borrower, ctx.id::<Uuid>("@pg.roles.borrower"));
     assert_eq!(
         ids.central_text,
-        ctx.id::<i32>("@libraries.central").to_string()
+        ctx.id::<i32>("@pg.libraries.central").to_string()
     );
     let first_name: String = sqlx::query_scalar("SELECT first_name FROM members WHERE id = $1")
         .bind(ids.alice)
@@ -230,18 +230,18 @@ async fn refs_are_passed_as_second_argument(ctx: ScenarioContext, ids: LibraryId
 #[scenario("library")]
 async fn refs_accept_a_mutable_binding(ctx: ScenarioContext, mut ids: LibraryIds) {
     ids.alice += 0;
-    assert_eq!(ids.alice, ctx.id::<i32>("@members.alice"));
+    assert_eq!(ids.alice, ctx.id::<i32>("@pg.members.alice"));
 }
 
 #[derive(ScenarioRefs)]
 struct UnknownRow {
-    #[scenario_ref("@members.nobody")]
+    #[scenario_ref("@pg.members.nobody")]
     _nobody: i32,
 }
 
 #[derive(ScenarioRefs)]
 struct WrongType {
-    #[scenario_ref("@members.alice")]
+    #[scenario_ref("@pg.members.alice")]
     _alice: Uuid,
 }
 
@@ -252,7 +252,37 @@ async fn unknown_ref_error_names_the_field_and_the_reference(ctx: ScenarioContex
         .ok_or("expected an error")?
         .to_string();
     assert!(message.contains("UnknownRow::_nobody"), "{message}");
-    assert!(message.contains("`@members.nobody`"), "{message}");
+    assert!(message.contains("\"@pg.members.nobody\""), "{message}");
+    Ok(())
+}
+
+#[scenario("library")]
+async fn the_former_reference_form_is_rejected_with_the_namespaced_form(
+    ctx: ScenarioContext,
+) -> TestResult {
+    let message = ctx
+        .try_id::<i32>("@members.alice")
+        .err()
+        .ok_or("expected an error")?
+        .to_string();
+    assert_eq!(
+        message,
+        "unknown reference \"@members.alice\": references are namespaced, did you mean \"@pg.members.alice\"?"
+    );
+    Ok(())
+}
+
+#[scenario("library")]
+async fn references_of_other_namespaces_are_not_supported_yet(ctx: ScenarioContext) -> TestResult {
+    let message = ctx
+        .try_id::<i32>("@s3.bucket.object")
+        .err()
+        .ok_or("expected an error")?
+        .to_string();
+    assert_eq!(
+        message,
+        "unknown reference \"@s3.bucket.object\": namespace \"s3\" not supported yet"
+    );
     Ok(())
 }
 
@@ -263,7 +293,7 @@ async fn unconvertible_ref_error_names_the_field_and_the_type(ctx: ScenarioConte
         .ok_or("expected an error")?
         .to_string();
     assert!(message.contains("WrongType::_alice"), "{message}");
-    assert!(message.contains("`@members.alice`"), "{message}");
+    assert!(message.contains("`@pg.members.alice`"), "{message}");
     assert!(message.contains("Uuid"), "{message}");
     Ok(())
 }

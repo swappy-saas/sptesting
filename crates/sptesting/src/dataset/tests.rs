@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::test_schema::library;
 use super::*;
-use crate::error::Suggestion;
+use crate::error::{ReferenceError, Suggestion};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -28,7 +28,7 @@ fn value<'a>(dataset: &'a Dataset, table: &str, key: &str, column: &str) -> Opti
 
 fn int_id(dataset: &Dataset, reference: &str) -> i64 {
     match dataset.id(reference) {
-        Some(IdValue::Int(id)) => *id,
+        Ok(Some(IdValue::Int(id))) => *id,
         other => panic!("{reference} has no integer id: {other:?}"),
     }
 }
@@ -38,7 +38,7 @@ fn base_scenario() -> Value {
         "libraries": { "central": { "name": "Central Library" } },
         "members": {
             "alice": {
-                "library_id": "@libraries.central",
+                "library_id": "@pg.libraries.central",
                 "name": "Alice",
                 "email": "alice@central.example",
                 "birth": "1990-05-04",
@@ -55,7 +55,7 @@ fn base_scenario() -> Value {
 #[test]
 fn rows_are_typed_and_references_resolved() -> TestResult {
     let dataset = build(base_scenario())?;
-    let library_id = int_id(&dataset, "@libraries.central");
+    let library_id = int_id(&dataset, "@pg.libraries.central");
     assert_eq!(
         value(&dataset, "members", "alice", "library_id"),
         Some(library_id.to_string().as_str())
@@ -96,13 +96,14 @@ fn ids_are_deterministic_and_stable_when_rows_are_added() -> TestResult {
     assert_eq!(first.ids, again.ids);
 
     let mut extended = base_scenario();
-    extended["members"]["aaa_first"] = json!({ "library_id": "@libraries.central", "name": "Zed" });
+    extended["members"]["aaa_first"] =
+        json!({ "library_id": "@pg.libraries.central", "name": "Zed" });
     extended["libraries"]["other"] = json!({ "name": "Other" });
     let extended = build(extended)?;
     for (row_key, id) in &first.ids {
         assert_eq!(extended.ids.get(row_key), Some(id), "{row_key} moved");
     }
-    let id = int_id(&first, "@members.alice");
+    let id = int_id(&first, "@pg.members.alice");
     assert!((1..=1 << 30).contains(&id));
     Ok(())
 }
@@ -111,9 +112,9 @@ fn ids_are_deterministic_and_stable_when_rows_are_added() -> TestResult {
 fn uuid_primary_keys_are_v5() -> TestResult {
     let mut scenario = base_scenario();
     scenario["roles"] =
-        json!({ "borrower": { "library_id": "@libraries.central", "name": "Borrower" } });
+        json!({ "borrower": { "library_id": "@pg.libraries.central", "name": "Borrower" } });
     let dataset = build(scenario)?;
-    match dataset.id("@roles.borrower") {
+    match dataset.id("@pg.roles.borrower")? {
         Some(IdValue::Uuid(uuid)) => assert_eq!(uuid.get_version_num(), 5),
         other => panic!("unexpected id {other:?}"),
     }
@@ -175,7 +176,7 @@ fn values_are_validated_against_the_column_type() {
 #[test]
 fn references_are_checked_against_foreign_keys() {
     let mut scenario = base_scenario();
-    scenario["members"]["alice"]["mentor_id"] = json!("@libraries.central");
+    scenario["members"]["alice"]["mentor_id"] = json!("@pg.libraries.central");
     let error = build_error(scenario);
     assert!(
         matches!(&error, MappingError::ReferenceWrongTable { expected, found, .. }
@@ -184,7 +185,7 @@ fn references_are_checked_against_foreign_keys() {
     );
 
     let mut scenario = base_scenario();
-    scenario["members"]["alice"]["library_id"] = json!("@libraries.centra");
+    scenario["members"]["alice"]["library_id"] = json!("@pg.libraries.centra");
     let error = build_error(scenario);
     assert!(
         error.to_string().contains("did you mean `central`"),
@@ -196,16 +197,16 @@ fn references_are_checked_against_foreign_keys() {
 fn references_work_in_text_and_array_columns() -> TestResult {
     let mut scenario = base_scenario();
     scenario["events"] = json!({
-        "badge": { "target": "@members.alice", "member_ids": ["@members.alice", 42, null] },
+        "created": { "target": "@pg.members.alice", "member_ids": ["@pg.members.alice", 42, null] },
     });
     let dataset = build(scenario)?;
-    let member = int_id(&dataset, "@members.alice");
+    let member = int_id(&dataset, "@pg.members.alice");
     assert_eq!(
-        value(&dataset, "events", "badge", "target"),
+        value(&dataset, "events", "created", "target"),
         Some(member.to_string().as_str())
     );
     assert_eq!(
-        value(&dataset, "events", "badge", "member_ids"),
+        value(&dataset, "events", "created", "member_ids"),
         Some(format!("{{\"{member}\",\"42\",NULL}}").as_str())
     );
     Ok(())
@@ -219,12 +220,12 @@ fn nested_children_are_linked_to_their_parent() -> TestResult {
         { "start_date": "2027-01-01", "monthly_fee": "17.5" },
     ]);
     scenario["members"]["bruno"] = json!({
-        "library_id": "@libraries.central",
+        "library_id": "@pg.libraries.central",
         "name": "Bruno",
         "subscriptions": { "annual_bruno": { "start_date": "2026-02-01" } },
     });
     let dataset = build(scenario)?;
-    let alice = int_id(&dataset, "@members.alice").to_string();
+    let alice = int_id(&dataset, "@pg.members.alice").to_string();
     assert_eq!(
         value(&dataset, "subscriptions", "members.alice.0", "member_id"),
         Some(alice.as_str())
@@ -233,7 +234,7 @@ fn nested_children_are_linked_to_their_parent() -> TestResult {
         value(&dataset, "subscriptions", "members.alice.1", "monthly_fee"),
         Some("17.5")
     );
-    let bruno = int_id(&dataset, "@members.bruno").to_string();
+    let bruno = int_id(&dataset, "@pg.members.bruno").to_string();
     assert_eq!(
         value(&dataset, "subscriptions", "annual_bruno", "member_id"),
         Some(bruno.as_str())
@@ -253,13 +254,15 @@ fn ambiguous_links_require_an_explicit_column() -> TestResult {
     );
 
     let mut scenario = base_scenario();
-    scenario["members"]["bruno"] = json!({ "library_id": "@libraries.central", "name": "Bruno" });
-    scenario["members"]["alice"]["loans.lender_id"] = json!([{ "borrower_id": "@members.bruno" }]);
+    scenario["members"]["bruno"] =
+        json!({ "library_id": "@pg.libraries.central", "name": "Bruno" });
+    scenario["members"]["alice"]["loans.lender_id"] =
+        json!([{ "borrower_id": "@pg.members.bruno" }]);
     let dataset = build(scenario)?;
     let loan = RowKey::new("loans", "members.alice.lender_id.0");
     assert_eq!(
         dataset.rows[&loan].values["lender_id"].as_deref(),
-        Some(int_id(&dataset, "@members.alice").to_string().as_str())
+        Some(int_id(&dataset, "@pg.members.alice").to_string().as_str())
     );
 
     let mut scenario = base_scenario();
@@ -281,7 +284,7 @@ fn missing_required_values_are_generated_or_get_a_minimal_parent() -> TestResult
     );
     assert_eq!(
         value(&dataset, "members", "solo", "library_id"),
-        Some(int_id(&dataset, "@libraries._auto").to_string().as_str())
+        Some(int_id(&dataset, "@pg.libraries._auto").to_string().as_str())
     );
     let generated_name =
         value(&dataset, "members", "solo", "name").ok_or("the name should be generated")?;
@@ -305,19 +308,19 @@ fn relation_aliases_create_link_rows() -> TestResult {
     )?;
     let mut scenario = base_scenario();
     scenario["roles"] = json!({
-        "borrower": { "library_id": "@libraries.central", "name": "Borrower" },
-        "manager": { "library_id": "@libraries.central", "name": "Manager" },
+        "borrower": { "library_id": "@pg.libraries.central", "name": "Borrower" },
+        "manager": { "library_id": "@pg.libraries.central", "name": "Manager" },
     });
-    scenario["members"]["alice"]["roles"] = json!(["@roles.borrower", "@roles.manager"]);
+    scenario["members"]["alice"]["roles"] = json!(["@pg.roles.borrower", "@pg.roles.manager"]);
     let dataset = Dataset::build(&schema, &relations, &scenario)?;
 
     let link = RowKey::new("library_cards", "members.alice.roles");
-    let member = int_id(&dataset, "@members.alice").to_string();
+    let member = int_id(&dataset, "@pg.members.alice").to_string();
     assert_eq!(
         dataset.rows[&link].values["member_id"].as_deref(),
         Some(member.as_str())
     );
-    let link_id = int_id(&dataset, "@library_cards.members.alice.roles").to_string();
+    let link_id = int_id(&dataset, "@pg.library_cards.members.alice.roles").to_string();
     for role in ["borrower", "manager"] {
         let row = &dataset.rows
             [&RowKey::new("library_card_roles", format!("members.alice.roles.{role}"))];
@@ -326,13 +329,13 @@ fn relation_aliases_create_link_rows() -> TestResult {
             Some(link_id.as_str())
         );
         let role_id = dataset
-            .id(&format!("@roles.{role}"))
+            .id(&format!("@pg.roles.{role}"))?
             .ok_or("the role should have an id")?
             .to_sql_text();
         assert_eq!(row.values["role_id"].as_deref(), Some(role_id.as_str()));
     }
 
-    scenario["members"]["alice"]["roles"] = json!(["@libraries.central"]);
+    scenario["members"]["alice"]["roles"] = json!(["@pg.libraries.central"]);
     assert!(matches!(
         Dataset::build(&schema, &relations, &scenario),
         Err(MappingError::AliasTargetMismatch { .. })
@@ -360,7 +363,7 @@ fn explicit_primary_keys_are_kept_and_duplicates_rejected() -> TestResult {
     let mut scenario = base_scenario();
     scenario["libraries"]["fixed"] = json!({ "id": 7, "name": "Fixed" });
     let dataset = build(scenario.clone())?;
-    assert_eq!(int_id(&dataset, "@libraries.fixed"), 7);
+    assert_eq!(int_id(&dataset, "@pg.libraries.fixed"), 7);
 
     scenario["libraries"]["other"] = json!({ "id": 7, "name": "Other" });
     assert!(matches!(
@@ -373,14 +376,63 @@ fn explicit_primary_keys_are_kept_and_duplicates_rejected() -> TestResult {
 #[test]
 fn references_parse_only_the_explicit_form() {
     assert_eq!(
-        parse_reference("@members.alice"),
-        Some(("members", "alice"))
+        parse_reference("@pg.members.alice"),
+        Ok(("members", "alice"))
     );
     assert_eq!(
-        parse_reference("@subscriptions.members.alice.0"),
-        Some(("subscriptions", "members.alice.0"))
+        parse_reference("@pg.subscriptions.members.alice.0"),
+        Ok(("subscriptions", "members.alice.0"))
     );
-    assert_eq!(parse_reference("members.alice"), None);
-    assert_eq!(parse_reference("@members"), None);
-    assert_eq!(parse_reference("@1members.x"), None);
+    for malformed in [
+        "members.alice",
+        "@members",
+        "@pg.members",
+        "@pg.1members.x",
+        "@.x",
+    ] {
+        assert_eq!(
+            parse_reference(malformed),
+            Err(ReferenceError::Invalid {
+                reference: malformed.to_owned()
+            }),
+            "{malformed}"
+        );
+    }
+}
+
+#[test]
+fn the_former_reference_form_suggests_the_namespaced_one() {
+    let error = parse_reference("@clients.main").err();
+    assert_eq!(
+        error.map(|error| error.to_string()).as_deref(),
+        Some(
+            "unknown reference \"@clients.main\": references are namespaced, did you mean \"@pg.clients.main\"?"
+        )
+    );
+}
+
+#[test]
+fn references_of_other_namespaces_are_not_supported_yet() {
+    for (reference, namespace) in [("@s3.bucket.object", "s3"), ("@redis.cache.entry", "redis")] {
+        let error = parse_reference(reference).err();
+        assert_eq!(
+            error.map(|error| error.to_string()),
+            Some(format!(
+                "unknown reference \"{reference}\": namespace \"{namespace}\" not supported yet"
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_scenario_with_the_former_reference_form_is_rejected() -> TestResult {
+    let mut scenario = base_scenario();
+    scenario["members"]["alice"]["library_id"] = json!("@libraries.central");
+    match build(scenario) {
+        Err(MappingError::Reference(ReferenceError::NotNamespaced { suggestion, .. })) => {
+            assert_eq!(suggestion, "@pg.libraries.central");
+        }
+        other => panic!("unexpected result {other:?}"),
+    }
+    Ok(())
 }

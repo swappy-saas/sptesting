@@ -18,24 +18,24 @@ use common::{BoxResult, TempProject, age_usage, connect_admin, exists, unique_ta
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const T1: &str = r#"{
-  postgres: {
+  pg: {
     libraries: { a: { name: 'A' } },
-    members: { u1: { library_id: '@libraries.a', first_name: 'U1' } },
+    members: { u1: { library_id: '@pg.libraries.a', first_name: 'U1' } },
   },
 }"#;
 const T2: &str = r#"(import '../t1.jsonnet') + {
-  postgres+: {
-    members+: { u2: { library_id: '@libraries.a', first_name: 'U2' } },
+  pg+: {
+    members+: { u2: { library_id: '@pg.libraries.a', first_name: 'U2' } },
   },
 }"#;
 const T3: &str = r#"(import '../t1.jsonnet') + {
-  postgres+: {
+  pg+: {
     libraries+: { b: { name: 'B' } },
   },
 }"#;
 const T4: &str = r#"(import '../t2.jsonnet') + {
-  postgres+: {
-    loans: { s: { lender_id: '@members.u1', borrower_id: '@members.u2', day: '2026-01-05' } },
+  pg+: {
+    loans: { s: { lender_id: '@pg.members.u1', borrower_id: '@pg.members.u2', day: '2026-01-05' } },
   },
 }"#;
 
@@ -78,10 +78,10 @@ async fn tree_is_built_in_order_and_only_the_changed_subtree_is_rebuilt() -> Tes
     temp.write_scenario(
         "t1/t2",
         r#"(import '../t1.jsonnet') + {
-  postgres+: {
+  pg+: {
     members+: {
-      u2: { library_id: '@libraries.a', first_name: 'U2' },
-      u3: { library_id: '@libraries.a', first_name: 'U3' },
+      u2: { library_id: '@pg.libraries.a', first_name: 'U2' },
+      u3: { library_id: '@pg.libraries.a', first_name: 'U3' },
     },
   },
 }"#,
@@ -124,14 +124,14 @@ async fn changing_an_imported_file_rebuilds_the_scenario_and_its_descendants() -
         (
             "t1/t2",
             r#"local m = import '../templates.libsonnet';
-(import '../t1.jsonnet') + { postgres+: { members+: { u2: m.member('U2') } } }"#,
+(import '../t1.jsonnet') + { pg+: { members+: { u2: m.member('U2') } } }"#,
         ),
         ("t1/t2/t4", T4),
         ("t1/t3", T3),
     ])?;
     temp.write_file(
         "templates.libsonnet",
-        "{ member(name):: { library_id: '@libraries.a', first_name: name } }",
+        "{ member(name):: { library_id: '@pg.libraries.a', first_name: name } }",
     )?;
     let project = temp.open()?;
     project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
@@ -139,7 +139,7 @@ async fn changing_an_imported_file_rebuilds_the_scenario_and_its_descendants() -
     temp.write_file(
         "templates.libsonnet",
         "{
-  member(name):: { library_id: '@libraries.a', first_name: name },
+  member(name):: { library_id: '@pg.libraries.a', first_name: name },
   unused(x):: x,
 }",
     )?;
@@ -153,7 +153,7 @@ async fn changing_an_imported_file_rebuilds_the_scenario_and_its_descendants() -
 
     temp.write_file(
         "templates.libsonnet",
-        "{ member(name):: { library_id: '@libraries.a', first_name: name + ' (template)' } }",
+        "{ member(name):: { library_id: '@pg.libraries.a', first_name: name + ' (template)' } }",
     )?;
     let project = temp.open()?;
     let plan = project.plan(&["t1/t2/t4", "t1/t3"]).await?;
@@ -182,10 +182,10 @@ async fn triggers_run_when_a_self_referencing_table_is_loaded() -> TestResult {
     let temp = TempProject::new(&[(
         "categories",
         r#"{
-  postgres: {
+  pg: {
     categories: {
       arts: { name: 'Arts' },
-      music: { name: 'Music', parent_id: '@categories.arts' },
+      music: { name: 'Music', parent_id: '@pg.categories.arts' },
     },
   },
 }"#,
@@ -205,7 +205,7 @@ async fn triggers_run_when_a_self_referencing_table_is_loaded() -> TestResult {
             (
                 "Music".to_owned(),
                 Some("category Music".to_owned()),
-                Some(scenario.id::<i32>("@categories.arts"))
+                Some(scenario.id::<i32>("@pg.categories.arts"))
             ),
         ]
     );
@@ -222,16 +222,16 @@ async fn a_cycle_closed_by_a_not_null_key_is_loaded_then_checked() -> TestResult
         (
             "shelf",
             r#"{
-  postgres: {
-    authors: { alice: { name: 'Alice', favorite_book_id: '@books.window' } },
-    books: { window: { title: 'Window', author_id: '@authors.alice' } },
+  pg: {
+    authors: { alice: { name: 'Alice', favorite_book_id: '@pg.books.window' } },
+    books: { window: { title: 'Window', author_id: '@pg.authors.alice' } },
   },
 }"#,
         ),
         (
             "orphan",
             r#"{
-  postgres: {
+  pg: {
     authors: { bob: { name: 'Bob' } },
     books: { hallway: { title: 'Hallway', author_id: 999999 } },
   },
@@ -247,8 +247,8 @@ async fn a_cycle_closed_by_a_not_null_key_is_loaded_then_checked() -> TestResult
     )
     .fetch_one(scenario.db())
     .await?;
-    assert_eq!(author, scenario.id::<i32>("@authors.alice"));
-    assert_eq!(favorite, Some(scenario.id::<i32>("@books.window")));
+    assert_eq!(author, scenario.id::<i32>("@pg.authors.alice"));
+    assert_eq!(favorite, Some(scenario.id::<i32>("@pg.books.window")));
     scenario.db().close().await;
 
     let Err(error) = project.prepare(&["orphan"]).await else {
@@ -419,7 +419,7 @@ async fn ids_are_stable_when_a_row_is_added_to_the_parent() -> TestResult {
     let scenario = project
         .open_scenario("t1/t2", Access::ReadOnly, None)
         .await?;
-    let u1: i32 = scenario.id("@members.u1");
+    let u1: i32 = scenario.id("@pg.members.u1");
     let stored: i32 = sqlx::query_scalar("SELECT id FROM members WHERE first_name = 'U1'")
         .fetch_one(scenario.db())
         .await?;
@@ -429,11 +429,11 @@ async fn ids_are_stable_when_a_row_is_added_to_the_parent() -> TestResult {
     temp.write_scenario(
         "t1",
         r#"{
-  postgres: {
+  pg: {
     libraries: { a: { name: 'A' }, aa: { name: 'AA' } },
     members: {
-      a0: { library_id: '@libraries.aa', first_name: 'A0' },
-      u1: { library_id: '@libraries.a', first_name: 'U1' },
+      a0: { library_id: '@pg.libraries.aa', first_name: 'A0' },
+      u1: { library_id: '@pg.libraries.a', first_name: 'U1' },
     },
   },
 }"#,
@@ -449,7 +449,7 @@ async fn ids_are_stable_when_a_row_is_added_to_the_parent() -> TestResult {
         stored_after, u1,
         "adding rows to the parent must not move existing ids"
     );
-    assert_eq!(scenario.id::<i32>("@members.u1"), u1);
+    assert_eq!(scenario.id::<i32>("@pg.members.u1"), u1);
     assert_eq!(count(scenario.db(), "members").await?, 3);
     scenario.db().close().await;
     project.purge().await?;
@@ -467,7 +467,7 @@ async fn read_only_role_can_only_select() -> TestResult {
     assert_eq!(user, sptesting::READER_ROLE);
     assert_eq!(count(scenario.db(), "members").await?, 1);
 
-    let library_id: i32 = scenario.id("@libraries.a");
+    let library_id: i32 = scenario.id("@pg.libraries.a");
     let forbidden = [
         format!("INSERT INTO members (library_id, first_name) VALUES ({library_id}, 'X')"),
         "UPDATE members SET first_name = 'X'".to_owned(),
@@ -518,7 +518,7 @@ async fn read_only_write_failure_suggests_mut() -> TestResult {
 
 /// Writes to a `mut` copy, then panics.
 async fn write_then_panic(ctx: ScenarioContext) -> TestResult {
-    let library_id: i32 = ctx.id("@libraries.a");
+    let library_id: i32 = ctx.id("@pg.libraries.a");
     // Sequence realigned: an insertion without an id does not collide with generated ids.
     sqlx::query("INSERT INTO members (library_id, first_name) VALUES ($1, 'New')")
         .bind(library_id)
@@ -563,10 +563,7 @@ async fn mut_copy_is_writable_and_dropped_even_after_a_panic() -> TestResult {
 
 #[tokio::test]
 async fn mapping_errors_name_the_scenario() -> TestResult {
-    let temp = TempProject::new(&[(
-        "bad",
-        "{ postgres: { members: { u: { frist_name: 'X' } } } }",
-    )])?;
+    let temp = TempProject::new(&[("bad", "{ pg: { members: { u: { frist_name: 'X' } } } }")])?;
     let project = temp.open()?;
     let Err(error) = project.prepare(&["bad"]).await else {
         panic!("an invalid scenario must be rejected");
@@ -600,7 +597,7 @@ fn a_table_at_the_root_of_a_scenario_is_rejected() -> TestResult {
 #[test]
 fn reserved_namespaces_are_rejected() -> TestResult {
     for (content, namespace) in [
-        ("{ postgres: {}, s3: { bucket: {} } }", "s3"),
+        ("{ pg: {}, s3: { bucket: {} } }", "s3"),
         ("{ redis: {} }", "redis"),
     ] {
         let temp = TempProject::new(&[("reserved", content)])?;
@@ -619,21 +616,21 @@ fn reserved_namespaces_are_rejected() -> TestResult {
     Ok(())
 }
 
-/// A scenario without `postgres` is an empty scenario; a `postgres` that is not an object is
+/// A scenario without `pg` is an empty scenario; a `pg` that is not an object is
 /// rejected.
 #[tokio::test]
-async fn the_postgres_namespace_is_optional_but_must_be_an_object() -> TestResult {
+async fn the_pg_namespace_is_optional_but_must_be_an_object() -> TestResult {
     let temp = TempProject::new(&[("empty", "{}")])?;
     let project = temp.open()?;
     project.prepare(&["empty"]).await?;
     project.purge().await?;
 
-    let temp = TempProject::new(&[("list", "{ postgres: [] }")])?;
+    let temp = TempProject::new(&[("list", "{ pg: [] }")])?;
     let Err(error) = sptesting::Project::from_env(&temp.root) else {
-        panic!("a `postgres` list must be rejected");
+        panic!("a `pg` list must be rejected");
     };
     assert!(
-        matches!(error, ScenarioError::PostgresNotObject { .. }),
+        matches!(error, ScenarioError::PgNotObject { .. }),
         "{error}"
     );
     Ok(())

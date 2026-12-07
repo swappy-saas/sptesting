@@ -60,14 +60,14 @@ impl Resolver<'_> {
         Ok(row)
     }
 
-    /// Row and id designated by `@table.key`.
+    /// Row and id designated by `@pg.<table>.<key>`.
     fn resolve_reference(&self, reference: &str) -> Result<(RowKey, &IdValue), MappingError> {
-        let Some((table, key)) = parse_reference(reference) else {
-            return Err(MappingError::ReferenceUnknownTable {
+        let (table, key) = parse_reference(reference).map_err(|error| {
+            MappingError::from_reference(error, || MappingError::ReferenceUnknownTable {
                 reference: reference.to_owned(),
                 suggestion: Suggestion(None),
-            });
-        };
+            })
+        })?;
         if self.schema.table(table).is_none() {
             return Err(MappingError::ReferenceUnknownTable {
                 reference: reference.to_owned(),

@@ -85,15 +85,15 @@ impl FromId for String {
 /// argument.
 ///
 /// Implement it with `#[derive(ScenarioRefs)]`: each field carries the reference of a row of
-/// the scenario in `#[scenario_ref("@table.key")]` and has the type of the column of that row
+/// the scenario in `#[scenario_ref("@pg.<table>.<key>")]` and has the type of the column of that row
 /// (any [`FromId`] type).
 ///
 /// ```ignore
 /// #[derive(ScenarioRefs)]
 /// struct Ids {
-///     #[scenario_ref("@members.alice")]
+///     #[scenario_ref("@pg.members.alice")]
 ///     alice: i32,
-///     #[scenario_ref("@roles.borrower")]
+///     #[scenario_ref("@pg.roles.borrower")]
 ///     borrower: Uuid,
 /// }
 ///
@@ -151,7 +151,7 @@ impl ScenarioContext {
         &self.pool
     }
 
-    /// Id of the row `@table.key`, in the type of the column (`i32`, `i64`, `Uuid`…).
+    /// Id of the row `@pg.<table>.<key>`, in the type of the column (`i32`, `i64`, `Uuid`…).
     ///
     /// Panics if the reference is unknown or does not convert: that is a bug in the test. See
     /// [`ScenarioContext::try_id`] for the fallible variant.
@@ -162,10 +162,10 @@ impl ScenarioContext {
         }
     }
 
-    /// Id of the row `@table.key`, in the type of the column; an error if the reference is
+    /// Id of the row `@pg.<table>.<key>`, in the type of the column; an error if the reference is
     /// unknown or does not convert.
     pub fn try_id<T: FromId>(&self, reference: &str) -> Result<T, ScenarioError> {
-        let Some(id) = self.dataset.id(reference) else {
+        let Some(id) = self.dataset.id(reference)? else {
             return Err(ScenarioError::UnknownReference {
                 reference: reference.to_owned(),
             });

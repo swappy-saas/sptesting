@@ -19,11 +19,11 @@
 //!   and its foreign keys are verified afterwards).
 //! - Running the tests: e.g.
 //!   `DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test -p <crate>`.
-//! - A scenario evaluates to an object whose only keys are the namespaces `postgres`, `s3` and
-//!   `redis`; any other key is an error. Only `postgres` (tables and rows) is supported: `s3` and
+//! - A scenario evaluates to an object whose only keys are the namespaces `pg`, `s3` and
+//!   `redis`; any other key is an error. Only `pg` (tables and rows) is supported: `s3` and
 //!   `redis` are reserved and rejected.
 //! - A scenario `scenarios/library/arrival.jsonnet` inherits from `scenarios/library.jsonnet`
-//!   (`(import '../library.jsonnet') + { postgres+: { … } }`); every scenario becomes a Postgres
+//!   (`(import '../library.jsonnet') + { pg+: { … } }`); every scenario becomes a Postgres
 //!   template built from the template of its parent.
 //! - `#[scenario("library/arrival", today = "2026-03-01")] async fn t(ctx: ScenarioContext)`
 //!   generates a `#[tokio::test]`: read-only on a shared copy by default, dedicated copy with

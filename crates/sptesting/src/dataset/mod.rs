@@ -13,7 +13,8 @@ use std::fmt;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::error::MappingError;
+use crate::error::{MappingError, ReferenceError};
+use crate::jsonnet::{PG, RESERVED};
 use crate::relations::Relations;
 use crate::schema::Schema;
 
@@ -35,7 +36,7 @@ impl RowKey {
 
 impl fmt::Display for RowKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "@{}.{}", self.table, self.key)
+        write!(f, "@pg.{}.{}", self.table, self.key)
     }
 }
 
@@ -93,22 +94,52 @@ impl Dataset {
         Ok(Self { rows, ids })
     }
 
-    /// Id of `@table.key`.
-    pub fn id(&self, reference: &str) -> Option<&IdValue> {
+    /// Id of `@pg.<table>.<key>`; `None` if the scenario has no such row.
+    pub fn id(&self, reference: &str) -> Result<Option<&IdValue>, ReferenceError> {
         let (table, key) = parse_reference(reference)?;
-        self.ids.get(&RowKey::new(table, key))
+        Ok(self.ids.get(&RowKey::new(table, key)))
     }
 }
 
-/// Splits `@table.key`; `None` if the string does not have that form.
-pub fn parse_reference(value: &str) -> Option<(&str, &str)> {
-    let (table, key) = value.strip_prefix('@')?.split_once('.')?;
-    let mut chars = table.chars();
-    let first_is_valid = chars
+/// Splits `@pg.<table>.<key>` into its table and its key.
+///
+/// The former form `@<table>.<key>` and the namespaces reserved for later versions are
+/// reported as such, with the form to write instead.
+pub fn parse_reference(value: &str) -> Result<(&str, &str), ReferenceError> {
+    let invalid = || ReferenceError::Invalid {
+        reference: value.to_owned(),
+    };
+    let body = value.strip_prefix('@').ok_or_else(invalid)?;
+    let (namespace, rest) = body.split_once('.').ok_or_else(invalid)?;
+    if !is_identifier(namespace) || rest.is_empty() {
+        return Err(invalid());
+    }
+    if namespace == PG {
+        let (table, key) = rest.split_once('.').ok_or_else(invalid)?;
+        return if is_identifier(table) && !key.is_empty() {
+            Ok((table, key))
+        } else {
+            Err(invalid())
+        };
+    }
+    if RESERVED.contains(&namespace) {
+        return Err(ReferenceError::UnsupportedNamespace {
+            reference: value.to_owned(),
+            namespace: namespace.to_owned(),
+        });
+    }
+    Err(ReferenceError::NotNamespaced {
+        reference: value.to_owned(),
+        suggestion: format!("@{PG}.{body}"),
+    })
+}
+
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
         .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
-    let valid_table = first_is_valid && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    (valid_table && !key.is_empty()).then_some((table, key))
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// JSON kind of a value, for error messages.

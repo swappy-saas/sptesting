@@ -2,7 +2,7 @@
 //!
 //! Integer: `1 + h(table, key, attempt) mod range`, where `h` is a truncated SHA-256; on a
 //! collision within the table the next attempt is used (keys are processed in order). UUID: v5
-//! of the same triple. An explicitly written id (literal or `'@table.key'`) is kept as is.
+//! of the same triple. An explicitly written id (literal or `'@pg.<table>.<key>'`) is kept as is.
 //! Adding a row therefore does not change the ids of the others (barring a collision, which is
 //! unlikely given the range).
 
@@ -47,9 +47,13 @@ pub(super) fn assign_ids(
                 Some(Value::String(text)) if text.starts_with('@') => {
                     let target = parse_reference(text)
                         .map(|(target_table, target_key)| RowKey::new(target_table, target_key))
-                        .ok_or_else(|| MappingError::ReferenceUnknownTable {
-                            reference: text.clone(),
-                            suggestion: Suggestion(None),
+                        .map_err(|error| {
+                            MappingError::from_reference(error, || {
+                                MappingError::ReferenceUnknownTable {
+                                    reference: text.clone(),
+                                    suggestion: Suggestion(None),
+                                }
+                            })
                         })?;
                     deferred.push((row_key.clone(), target));
                 }

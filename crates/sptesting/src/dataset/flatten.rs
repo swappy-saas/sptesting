@@ -234,7 +234,8 @@ impl<'a> Flattener<'a> {
         let mut target_rows = Vec::with_capacity(targets.len());
         for target in targets {
             let reference = target.as_str().ok_or_else(invalid)?;
-            let (table, key) = parse_reference(reference).ok_or_else(invalid)?;
+            let (table, key) = parse_reference(reference)
+                .map_err(|error| MappingError::from_reference(error, invalid))?;
             if table != alias.target {
                 return Err(MappingError::AliasTargetMismatch {
                     table: source.table.clone(),
@@ -279,7 +280,7 @@ impl<'a> Flattener<'a> {
     }
 
     /// For each required foreign key (NOT NULL, no default) left unset, points to the
-    /// minimal parent `@table._auto` of the referenced table, creating it if needed.
+    /// minimal parent `@pg.<table>._auto` of the referenced table, creating it if needed.
     fn add_auto_parents(&mut self) {
         let mut pending: Vec<RowKey> = self.rows.keys().cloned().collect();
         while let Some(row_key) = pending.pop() {

@@ -12,9 +12,9 @@ Tests that talk to Postgres usually pay twice: once to write the fixtures (long 
 scripts that break whenever the schema changes), and once at run time (every test rebuilds its
 data). sptesting addresses both:
 
-- **Scenarios are data, not SQL.** A scenario is a Jsonnet object whose `postgres` namespace
-  holds tables and rows. Rows are
-  named, reference each other with `'@table.key'`, can be nested under their parent, and only
+- **Scenarios are data, not SQL.** A scenario is a Jsonnet object whose `pg` namespace
+  holds tables and rows. Rows are named, reference each other with `'@pg.<table>.<key>'`, can
+  be nested under their parent, and only
   need the columns the test cares about: required columns get generated values. Scenarios
   inherit from each other through their folder layout.
 - **Scenarios are cached as Postgres templates.** Each scenario is built once into a template
@@ -42,7 +42,7 @@ sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 
 `sptesting` 0.2.x and 0.3.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
 sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
-a `postgres` namespace (see [Scenario format](#scenario-format)).
+a `pg` namespace (see [Scenario format](#scenario-format)).
 
 ## Quick start
 
@@ -76,12 +76,12 @@ a `postgres` namespace (see [Scenario format](#scenario-format)).
 
    ```jsonnet
    {
-     postgres: {
+     pg: {
        authors: {
          ursula: { name: 'Ursula' },
        },
        books: {
-         earthsea: { author_id: '@authors.ursula', title: 'A Wizard of Earthsea' },
+         earthsea: { author_id: '@pg.authors.ursula', title: 'A Wizard of Earthsea' },
        },
      },
    }
@@ -95,10 +95,10 @@ a `postgres` namespace (see [Scenario format](#scenario-format)).
    #[scenario("shelf")]
    async fn books_have_an_author(ctx: ScenarioContext) -> Result<(), sqlx::Error> {
        let author: i32 = sqlx::query_scalar("SELECT author_id FROM books WHERE id = $1")
-           .bind(ctx.id::<i32>("@books.earthsea"))
+           .bind(ctx.id::<i32>("@pg.books.earthsea"))
            .fetch_one(ctx.db())
            .await?;
-       assert_eq!(author, ctx.id::<i32>("@authors.ursula"));
+       assert_eq!(author, ctx.id::<i32>("@pg.authors.ursula"));
        Ok(())
    }
    ```
@@ -138,8 +138,8 @@ the `Debug` rendering of the error, so the body can use `?`.
 | Method | Returns |
 | --- | --- |
 | `ctx.db()` | the `sqlx::PgPool` connected to the test database |
-| `ctx.id::<T>("@table.key")` | the id of a scenario row, as `i16`, `i32`, `i64`, `Uuid` or `String`; panics on an unknown reference |
-| `ctx.try_id::<T>("@table.key")` | same as `ctx.id`, as a `Result` |
+| `ctx.id::<T>("@pg.<table>.<key>")` | the id of a scenario row, as `i16`, `i32`, `i64`, `Uuid` or `String`; panics on an unknown reference |
+| `ctx.try_id::<T>("@pg.<table>.<key>")` | same as `ctx.id`, as a `Result` |
 | `ctx.today()` | the date given by `today = "…"`, otherwise the real date (UTC) |
 | `ctx.now()` | noon UTC on `today` when it is given, otherwise the real time |
 | `ctx.database()` | the name of the test database |
@@ -151,7 +151,7 @@ sptesting does not impose a clock abstraction: build your own from `ctx.today()`
 ### Loading row ids with `ScenarioRefs`
 
 A test that needs several ids can declare them once in a struct. `#[derive(ScenarioRefs)]`
-resolves each `#[scenario_ref("@table.key")]` field like `ctx.id` does (the field has the type of
+resolves each `#[scenario_ref("@pg.<table>.<key>")]` field like `ctx.id` does (the field has the type of
 the id column: `i16`, `i32`, `i64`, `Uuid` or `String`), and `#[scenario]` passes the struct as
 an optional second argument of the test:
 
@@ -160,9 +160,9 @@ use sptesting::{ScenarioContext, ScenarioRefs, scenario};
 
 #[derive(ScenarioRefs)]
 struct Ids {
-    #[scenario_ref("@authors.ursula")]
+    #[scenario_ref("@pg.authors.ursula")]
     ursula: i32,
-    #[scenario_ref("@books.earthsea")]
+    #[scenario_ref("@pg.books.earthsea")]
     earthsea: i32,
 }
 
@@ -173,43 +173,56 @@ async fn renames_a_book(ctx: ScenarioContext, ids: Ids) { /* ids.ursula, ids.ear
 The ids are loaded once the database is ready. An unknown reference, or an id that does not
 convert to the type of the field, fails the test with a message naming the struct, the field and
 the reference. `ScenarioRefs::load(&ctx)` returns the same error as a `Result`, and
-`ctx.try_id::<T>("@table.key")` is the fallible `ctx.id`. The macros fail to compile on a
+`ctx.try_id::<T>("@pg.<table>.<key>")` is the fallible `ctx.id`. The macros fail to compile on a
 `#[scenario]` test with more than two arguments or a second argument that is not a plain
 identifier, and on a derive whose field lacks `#[scenario_ref("…")]`.
 
 ## Scenario format
 
-A scenario file must evaluate to an object whose only keys are the namespaces `postgres`, `s3`
+A scenario file must evaluate to an object whose only keys are the namespaces `pg`, `s3`
 and `redis`. Any other key at the root is an error that names the key and the scenario file:
 
 ```text
-scenario tests/scenarios/shelf.jsonnet has the top-level key `authors`: the root of a scenario only holds the namespaces `postgres`, `s3` and `redis`; put the tables under `postgres: { … }`
+scenario tests/scenarios/shelf.jsonnet has the top-level key `authors`: the root of a scenario only holds the namespaces `pg`, `s3` and `redis`; put the tables under `pg: { … }`
 ```
 
-Only `postgres` is supported today. `s3` and `redis` are reserved: a scenario that uses either
+Only `pg` is supported today. `s3` and `redis` are reserved: a scenario that uses either
 fails with an error saying that this version of sptesting does not support it yet. A scenario
-without `postgres` is empty.
+without `pg` is empty.
 
-### Postgres namespace
+### `pg` namespace
 
-The `postgres` namespace is an object whose keys are tables of the `public` schema. Each
+The `pg` namespace is an object whose keys are tables of the `public` schema. Each
 table is an object of **named rows**: the key of a row (`ursula`) is its name in the scenario,
-never stored in the database. The rest of this section describes the content of `postgres`.
+never stored in the database. The rest of this section describes the content of `pg`.
 
 ### References
 
-`'@table.key'` stands for the primary key of a row of the scenario. References work in
+`'@pg.<table>.<key>'` stands for the primary key of a row of the scenario. References work in
 foreign key columns, but also in text columns and in arrays:
 
 ```jsonnet
 {
-  postgres: {
+  pg: {
     audit_events: {
-      created: { target: '@members.alice', member_ids: ['@members.alice', '@members.claire'] },
+      created: { target: '@pg.members.alice', member_ids: ['@pg.members.alice', '@pg.members.claire'] },
     },
   },
 }
 ```
+
+A reference starts with the namespace of the row it designates. Writing the table without its
+namespace (`'@members.alice'`) is an error that suggests the right form, and so is a reference
+into a namespace that is reserved but not supported yet (`'@s3.<bucket>.<object>'`,
+`'@redis.<database>.<entry>'`):
+
+```text
+unknown reference "@members.alice": references are namespaced, did you mean "@pg.members.alice"?
+unknown reference "@s3.covers.shelf": namespace "s3" not supported yet
+```
+
+The same rules apply wherever a reference is written: scenario values, relation aliases,
+`#[scenario_ref("…")]`, `ctx.id` and `ctx.try_id`.
 
 A reference in a foreign key column is checked against the referenced table. Unknown tables,
 columns and rows are reported with a "did you mean …?" suggestion.
@@ -227,7 +240,7 @@ either as a list (anonymous rows) or as an object (named rows, which can be refe
 
 ```jsonnet
 {
-  postgres: {
+  pg: {
     members: {
       alice: {
         first_name: 'Alice',
@@ -246,7 +259,7 @@ the parent table, name the column as `'table.column'`, as for `loans` above.
 
 Columns left out keep their `DEFAULT` (or `NULL`). A `NOT NULL` column without a default gets a
 generated value of its type. A required foreign key left unset points to a minimal parent row,
-`@table._auto`, created on the fly. Generated columns (`GENERATED ALWAYS AS … STORED`) cannot be
+`@pg.<table>._auto`, created on the fly. Generated columns (`GENERATED ALWAYS AS … STORED`) cannot be
 written.
 
 ### Relation aliases
@@ -259,7 +272,7 @@ A `relations` file declares shortcuts through link tables. With
 }
 ```
 
-a row of `members` can write `roles: ['@roles.borrower']`, and sptesting creates the rows of
+a row of `members` can write `roles: ['@pg.roles.borrower']`, and sptesting creates the rows of
 `library_cards` and `library_card_roles` that connect them.
 
 ### Inheritance by folder
@@ -271,7 +284,7 @@ parent and extends it with Jsonnet:
 
 ```jsonnet
 (import '../library.jsonnet') + {
-  postgres+: {
+  pg+: {
     members+: {
       bruno: { first_name: 'Bruno' },
       alice+: { email: 'alice@elsewhere.test' },  // update a row of the parent
