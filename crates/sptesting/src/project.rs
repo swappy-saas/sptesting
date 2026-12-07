@@ -26,7 +26,7 @@ use crate::scheduler::build_in_dependency_order;
 use crate::schema::{Schema, introspect};
 use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
-    is_duplicate, short,
+    is_duplicate, is_missing_database, short,
 };
 
 /// Environment variable holding the URL of the test Postgres server (superuser connection).
@@ -584,7 +584,29 @@ impl Project {
     /// Opens a scenario for a test: a shared read-only copy, or a dedicated `mut` copy (to be
     /// removed with [`Project::drop_copy`]). The first call in the process runs the cleanup
     /// ([`Project::remove_unused`]).
+    ///
+    /// A template or a read copy removed by another process's cleanup since this process
+    /// prepared it is rebuilt under its hash lock, then the opening is retried once.
     pub async fn open_scenario(
+        &self,
+        scenario: &str,
+        access: Access,
+        today: Option<NaiveDate>,
+    ) -> Result<ScenarioContext> {
+        match self.open_scenario_once(scenario, access, today).await {
+            Err(ScenarioError::Database(error)) if is_missing_database(&error) => {
+                {
+                    let mut cache = self.cache();
+                    cache.prepared.remove(scenario);
+                    cache.readable.remove(scenario);
+                }
+                self.open_scenario_once(scenario, access, today).await
+            }
+            opened => opened,
+        }
+    }
+
+    async fn open_scenario_once(
         &self,
         scenario: &str,
         access: Access,

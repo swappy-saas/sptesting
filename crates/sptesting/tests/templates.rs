@@ -884,3 +884,52 @@ fn a_zero_build_concurrency_is_rejected() -> TestResult {
     );
     Ok(())
 }
+
+/// A template removed by another process's cleanup after this process prepared it is rebuilt
+/// when a test opens the scenario, for a `mut` copy as for a read copy.
+#[tokio::test]
+async fn a_template_dropped_after_the_preparation_is_rebuilt_on_open() -> TestResult {
+    let temp = tree()?;
+    let project = temp.open()?;
+    project.prepare(&["t1/t2"]).await?;
+    let first = project
+        .open_scenario("t1/t2", Access::ReadOnly, None)
+        .await?;
+    first.db().close().await;
+    let read_copy = first.database().to_owned();
+
+    // Another process's cleanup: the template of the scenario and its parent, and the read copy.
+    let mut admin = connect_admin().await?;
+    for database in [
+        project.template_database("t1/t2")?,
+        project.template_database("t1")?,
+        read_copy.clone(),
+    ] {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER DATABASE \"{database}\" IS_TEMPLATE false"
+        )))
+        .execute(&mut admin)
+        .await
+        .ok();
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE \"{database}\"")))
+            .execute(&mut admin)
+            .await?;
+    }
+    admin.close().await?;
+
+    let writable = project
+        .open_scenario("t1/t2", Access::Mutable, None)
+        .await?;
+    assert_eq!(count(writable.db(), "members").await?, 2);
+    let database = writable.database().to_owned();
+    writable.db().close().await;
+    project.drop_copy(&database).await?;
+
+    let read = project
+        .open_scenario("t1/t2", Access::ReadOnly, None)
+        .await?;
+    assert_eq!(count(read.db(), "members").await?, 2);
+    read.db().close().await;
+    project.purge().await?;
+    Ok(())
+}

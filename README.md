@@ -36,11 +36,11 @@ data). sptesting addresses both:
 
 ```toml
 [dev-dependencies]
-sptesting = "0.3"
+sptesting = "0.4"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 
-`sptesting` 0.2.x and 0.3.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
+`sptesting` 0.2.x to 0.4.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
 sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
 a `pg` namespace (see [Scenario format](#scenario-format)).
 

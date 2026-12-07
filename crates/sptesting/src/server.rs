@@ -529,7 +529,7 @@ fn lock_key(label: &str) -> i64 {
 }
 
 /// SQLSTATE `3D000` (`invalid_catalog_name`): the database does not exist.
-fn is_missing_database(error: &sqlx::Error) -> bool {
+pub(crate) fn is_missing_database(error: &sqlx::Error) -> bool {
     has_code(error, &["3D000"])
 }
 
