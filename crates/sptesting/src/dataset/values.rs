@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::flatten::Fields;
-use super::{IdValue, Row, RowKey, json_kind, parse_reference};
+use super::{IdValue, Row, RowKey, json_kind, parse_row_reference};
 use crate::error::{MappingError, Suggestion};
 use crate::schema::{Column, ColumnKind, ScalarType, Schema, Table};
 
@@ -62,7 +62,7 @@ impl Resolver<'_> {
 
     /// Row and id designated by `@pg.<table>.<key>`.
     fn resolve_reference(&self, reference: &str) -> Result<(RowKey, &IdValue), MappingError> {
-        let (table, key) = parse_reference(reference).map_err(|error| {
+        let (table, key) = parse_row_reference(reference).map_err(|error| {
             MappingError::from_reference(error, || MappingError::ReferenceUnknownTable {
                 reference: reference.to_owned(),
                 suggestion: Suggestion(None),

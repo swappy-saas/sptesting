@@ -1,11 +1,14 @@
-//! Temporary projects for the integration tests, and direct access to the server behind
-//! `DATABASE_URL`.
+//! Temporary projects for the integration tests, and direct access to the Postgres server of the
+//! tests (`DATABASE_URL`, or the embedded server).
+//!
+//! Each test binary uses a part of these helpers.
+#![allow(dead_code)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use sptesting::{DATABASE_URL_VARIABLE, Project};
+use sptesting::{Project, database_url};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection, PgConnection};
 
@@ -91,7 +94,7 @@ impl TempProject {
         Ok(())
     }
 
-    /// (Re)opens the project: re-reads the scenario files. `DATABASE_URL` must be set.
+    /// (Re)opens the project: re-reads the scenario files.
     pub fn open(&self) -> BoxResult<Project> {
         Ok(Project::from_env(&self.root)?)
     }
@@ -104,11 +107,11 @@ impl Drop for TempProject {
 }
 
 fn server_options() -> BoxResult<PgConnectOptions> {
-    let url = std::env::var(DATABASE_URL_VARIABLE)?;
+    let url = database_url()?;
     Ok(url.parse::<PgConnectOptions>()?.disable_statement_logging())
 }
 
-/// Connection to the administration database of `DATABASE_URL`.
+/// Connection to the administration database of the server.
 pub async fn connect_admin() -> BoxResult<PgConnection> {
     Ok(server_options()?.connect().await?)
 }

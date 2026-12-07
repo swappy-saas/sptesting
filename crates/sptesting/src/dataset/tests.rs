@@ -377,11 +377,30 @@ fn explicit_primary_keys_are_kept_and_duplicates_rejected() -> TestResult {
 fn references_parse_only_the_explicit_form() {
     assert_eq!(
         parse_reference("@pg.members.alice"),
-        Ok(("members", "alice"))
+        Ok(Reference::Row {
+            table: "members",
+            key: "alice"
+        })
     );
     assert_eq!(
         parse_reference("@pg.subscriptions.members.alice.0"),
-        Ok(("subscriptions", "members.alice.0"))
+        Ok(Reference::Row {
+            table: "subscriptions",
+            key: "members.alice.0"
+        })
+    );
+    assert_eq!(
+        parse_reference("@s3.assets.example.cover"),
+        Ok(Reference::S3 {
+            path: "assets.example.cover"
+        })
+    );
+    assert_eq!(
+        parse_reference("@redis.cache.session.alice"),
+        Ok(Reference::Redis {
+            database: "cache",
+            entry: "session.alice"
+        })
     );
     for malformed in [
         "members.alice",
@@ -389,6 +408,10 @@ fn references_parse_only_the_explicit_form() {
         "@pg.members",
         "@pg.1members.x",
         "@.x",
+        "@s3.bucket",
+        "@s3..object",
+        "@redis.cache",
+        "@redis.1cache.entry",
     ] {
         assert_eq!(
             parse_reference(malformed),
@@ -412,14 +435,20 @@ fn the_former_reference_form_suggests_the_namespaced_one() {
 }
 
 #[test]
-fn references_of_other_namespaces_are_not_supported_yet() {
-    for (reference, namespace) in [("@s3.bucket.object", "s3"), ("@redis.cache.entry", "redis")] {
-        let error = parse_reference(reference).err();
+fn a_row_cannot_reference_an_s3_object_or_a_redis_entry() {
+    for (reference, namespace, what) in [
+        ("@s3.covers.earthsea", "s3", "an S3 object"),
+        ("@redis.cache.session", "redis", "a Redis entry"),
+    ] {
+        let mut scenario = base_scenario();
+        scenario["members"]["alice"]["email"] = json!(reference);
         assert_eq!(
-            error.map(|error| error.to_string()),
-            Some(format!(
-                "unknown reference \"{reference}\": namespace \"{namespace}\" not supported yet"
-            ))
+            build_error(scenario),
+            MappingError::Reference(ReferenceError::NotARow {
+                reference: reference.to_owned(),
+                namespace,
+                what,
+            })
         );
     }
 }

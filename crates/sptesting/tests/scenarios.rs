@@ -273,16 +273,18 @@ async fn the_former_reference_form_is_rejected_with_the_namespaced_form(
 }
 
 #[scenario("library")]
-async fn references_of_other_namespaces_are_not_supported_yet(ctx: ScenarioContext) -> TestResult {
-    let message = ctx
-        .try_id::<i32>("@s3.bucket.object")
-        .err()
-        .ok_or("expected an error")?
-        .to_string();
-    assert_eq!(
-        message,
-        "unknown reference \"@s3.bucket.object\": namespace \"s3\" not supported yet"
-    );
+async fn an_unknown_s3_or_redis_reference_is_reported(ctx: ScenarioContext) -> TestResult {
+    for reference in ["@s3.bucket.object", "@redis.cache.entry"] {
+        let message = ctx
+            .try_id::<String>(reference)
+            .err()
+            .ok_or("expected an error")?
+            .to_string();
+        assert!(
+            message.starts_with(&format!("unknown reference \"{reference}\"")),
+            "{message}"
+        );
+    }
     Ok(())
 }
 

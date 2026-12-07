@@ -225,9 +225,47 @@ pub enum ScenarioError {
     #[error("invalid {path}: `build_concurrency` must be at least 1")]
     InvalidBuildConcurrency { path: PathBuf },
     #[error(
-        "DATABASE_URL is not set: it must point to the Postgres server of the tests, as a superuser; sptesting creates its own databases next to the one it names (e.g. postgres://user:password@localhost:5432/postgres)"
+        "cannot locate the cargo target directory from the test binary {exe}: the embedded servers keep their files under it"
     )]
-    MissingDatabaseUrl,
+    TargetDirNotFound { exe: PathBuf },
+    #[error(
+        "cannot start the embedded Postgres server (used because DATABASE_URL is not set): {message}"
+    )]
+    EmbeddedPostgres { message: String },
+    #[error(
+        "Valkey has no prebuilt binary for {os}/{arch}: set SPTESTING_VALKEY_BIN to the path of a `valkey-server` (or `redis-server`) binary"
+    )]
+    UnsupportedValkeyPlatform {
+        os: &'static str,
+        arch: &'static str,
+    },
+    #[error("cannot download {url}: {message}")]
+    Download { url: String, message: String },
+    #[error("{url} has the SHA-256 checksum {actual}, expected {expected}")]
+    ChecksumMismatch {
+        url: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("archive {url} does not contain `{entry}`")]
+    MissingArchiveEntry { url: String, entry: &'static str },
+    #[error(
+        "cannot install Valkey: {source}\nhint: set SPTESTING_VALKEY_BIN to the path of a `valkey-server` (or `redis-server`) binary to use one of your own"
+    )]
+    ValkeyInstall {
+        #[source]
+        source: Box<ScenarioError>,
+    },
+    #[error("cannot start Valkey ({binary}): {message}")]
+    ValkeyStart { binary: PathBuf, message: String },
+    #[error("the {count} Redis databases of the Valkey server are all in use by running tests")]
+    RedisDatabasesExhausted { count: u32 },
+    #[error("Redis command `{command}` failed: {message}")]
+    Redis { command: String, message: String },
+    #[error(
+        "scenario `{scenario}` has no Redis database `{database}`: declare it in the scenario, e.g. redis: {{ {database}: {{}} }}"
+    )]
+    UnknownRedisDatabase { scenario: String, database: String },
     #[error("invalid DATABASE_URL: {0}")]
     InvalidDatabaseUrl(#[source] sqlx::Error),
     #[error("database error: {0}")]
@@ -252,10 +290,6 @@ pub enum ScenarioError {
         "scenario {path} has the top-level key `{key}`: the root of a scenario only holds the namespaces `pg`, `s3` and `redis`; put the tables under `pg: {{ … }}`"
     )]
     UnknownNamespace { path: PathBuf, key: String },
-    #[error(
-        "scenario {path} uses the `{namespace}` namespace, which this version of sptesting does not support yet"
-    )]
-    UnsupportedNamespace { path: PathBuf, namespace: String },
     #[error("the `pg` namespace of scenario {path} must be an object of tables, not {kind}")]
     PgNotObject { path: PathBuf, kind: &'static str },
     #[error("the introspected schema of the root template is missing: prepare a scenario first")]
@@ -276,6 +310,12 @@ pub enum ScenarioError {
         #[source]
         source: Box<MappingError>,
     },
+    #[error("scenario `{scenario}`: {source}")]
+    Store {
+        scenario: String,
+        #[source]
+        source: Box<StoreError>,
+    },
     #[error("relations file {path}: {source}")]
     Relations {
         path: PathBuf,
@@ -294,7 +334,7 @@ pub enum ScenarioError {
     #[error(transparent)]
     Reference(#[from] ReferenceError),
     #[error(
-        "unknown reference \"{reference}\": expected \"@pg.<table>.<key>\" naming a row of the scenario"
+        "unknown reference \"{reference}\": expected \"@pg.<table>.<key>\", \"@s3.<bucket>.<object>\" or \"@redis.<database>.<entry>\" naming a row, an object or an entry of the scenario"
     )]
     UnknownReference { reference: String },
     #[error("`{reference}` has id {id} which does not convert to {target}")]
@@ -323,10 +363,92 @@ pub enum ReferenceError {
         reference: String,
         suggestion: String,
     },
-    #[error("unknown reference \"{reference}\": namespace \"{namespace}\" not supported yet")]
-    UnsupportedNamespace {
+    #[error(
+        "\"{reference}\" names {what}, not a row: a `pg` value can only reference rows (\"@pg.<table>.<key>\"); write the key itself, e.g. `$.{namespace}.<…>.key`"
+    )]
+    NotARow {
         reference: String,
-        namespace: String,
+        namespace: &'static str,
+        what: &'static str,
+    },
+}
+
+/// Errors in the `s3` and `redis` namespaces of a scenario (independent of the servers).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    #[error("the `{namespace}` namespace must be an object of {content}, not {found}")]
+    NamespaceNotObject {
+        namespace: &'static str,
+        content: &'static str,
+        found: &'static str,
+    },
+    #[error("{container} `{name}` must be an object, not {found}")]
+    ContainerNotObject {
+        container: &'static str,
+        name: String,
+        found: &'static str,
+    },
+    #[error(
+        "invalid Redis database name `{name}`: a name is made of letters, digits and `_` and does not start with a digit"
+    )]
+    InvalidDatabaseName { name: String },
+    #[error("invalid {what} name `{name}` in {container} `{parent}`: a name is a non-empty string")]
+    InvalidName {
+        what: &'static str,
+        container: &'static str,
+        parent: String,
+        name: String,
+    },
+    #[error("`{reference}` must be an object, not {found}")]
+    EntryNotObject {
+        reference: String,
+        found: &'static str,
+    },
+    #[error("unknown field `{field}` in `{reference}`{suggestion} (expected {expected})")]
+    UnknownField {
+        reference: String,
+        field: String,
+        suggestion: Suggestion,
+        expected: &'static str,
+    },
+    #[error("`{reference}` has no `key`: set the key of the {what}, e.g. key: 'a/b'")]
+    MissingKey {
+        reference: String,
+        what: &'static str,
+    },
+    #[error("`{field}` of `{reference}` must be {expected}, not {found}")]
+    InvalidField {
+        reference: String,
+        field: &'static str,
+        expected: &'static str,
+        found: &'static str,
+    },
+    #[error("`{reference}` must have exactly one of `body` and `body_base64`")]
+    BodyChoice { reference: String },
+    #[error("`body_base64` of `{reference}` is not valid base64: {reason}")]
+    InvalidBase64 { reference: String, reason: String },
+    #[error("`{reference}` must have exactly one of `value`, `hash`, `list` and `set`")]
+    ValueChoice { reference: String },
+    #[error("`{field}` of `{reference}` is empty: Redis does not store an empty {field}")]
+    EmptyValue {
+        reference: String,
+        field: &'static str,
+    },
+    #[error("`ttl` of `{reference}` must be a positive whole number of seconds")]
+    InvalidTtl { reference: String },
+    #[error("`{first}` and `{second}` have the same key `{key}`")]
+    DuplicateKey {
+        first: String,
+        second: String,
+        key: String,
+    },
+    #[error(
+        "`{reference}` names two objects (bucket `{first}` and bucket `{second}`): rename one of them"
+    )]
+    AmbiguousReference {
+        reference: String,
+        first: String,
+        second: String,
     },
 }
 
