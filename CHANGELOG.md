@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.1
+
+### Changed
+
+- **The default servers directory is shared by the whole machine.** Without `servers_dir` in
+  `sptesting.toml` nor `SPTESTING_SERVERS_DIR`, the embedded Postgres server, its templates and
+  Valkey now live in `$XDG_CACHE_HOME/sptesting` when `XDG_CACHE_HOME` is set and not empty,
+  otherwise in `~/.cache/sptesting` (on macOS too), instead of `target/sptesting`: every project
+  and git worktree of the machine reuses one server and one set of templates. Without a usable
+  `XDG_CACHE_HOME` or `HOME`, the old default `target/sptesting` is kept. To get the previous
+  behavior back, set `servers_dir = "target/sptesting"` in `sptesting.toml` (relative to that
+  file, so to the target directory of a project whose `sptesting.toml` is at the root of the
+  workspace) or `SPTESTING_SERVERS_DIR=target/sptesting`. A server already started in
+  `target/sptesting` keeps running until stopped; `cargo clean` no longer removes the default
+  directory.
+
 ## 0.6.0
 
 ### Added

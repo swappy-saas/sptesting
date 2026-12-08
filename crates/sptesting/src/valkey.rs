@@ -11,7 +11,7 @@
 //! once into `<servers dir>/valkey/<version>-<os>-<arch>` and checked against its SHA-256:
 //! the official Linux builds of download.valkey.io, or the macOS builds attached by the CI of
 //! sptesting to a release of its repository (see `.github/workflows/valkey-binaries.yml`).
-//! The servers directory is `target/sptesting` unless `servers_dir` or `SPTESTING_SERVERS_DIR`
+//! The servers directory is `~/.cache/sptesting` (`$XDG_CACHE_HOME/sptesting`) unless `servers_dir` or `SPTESTING_SERVERS_DIR`
 //! says otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};

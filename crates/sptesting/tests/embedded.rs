@@ -7,7 +7,7 @@ use sptesting::{Access, Project, embedded_postgres_url};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// The embedded server is started (or found running) without `DATABASE_URL`, keeps its files
-/// under the target directory, runs without durability, and serves scenarios.
+/// under the servers directory, runs without durability, and serves scenarios.
 #[tokio::test]
 async fn the_embedded_server_serves_scenarios() -> TestResult {
     let url = embedded_postgres_url()?;

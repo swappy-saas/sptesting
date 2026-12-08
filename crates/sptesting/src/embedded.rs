@@ -1,9 +1,11 @@
 //! Servers run by sptesting itself, with their files in the servers directory: the embedded
 //! Postgres server used when `DATABASE_URL` is not set, and the downloads they need.
 //!
-//! The servers directory is `target/sptesting` in the cargo target directory, unless the
-//! `servers_dir` key of `sptesting.toml` or the `SPTESTING_SERVERS_DIR` variable (which wins)
-//! names another one.
+//! The servers directory is `$XDG_CACHE_HOME/sptesting` (`~/.cache/sptesting` when
+//! `XDG_CACHE_HOME` is not set), shared by every project and git worktree of the machine, unless
+//! the `servers_dir` key of `sptesting.toml` or the `SPTESTING_SERVERS_DIR` variable (which
+//! wins) names another one. Without a usable `XDG_CACHE_HOME` or `HOME`, it is `target/sptesting`
+//! in the cargo target directory.
 //!
 //! The embedded Postgres server is shared by every test process of the machine that uses the
 //! same servers directory, whichever project or checkout it belongs to: the first one installs
@@ -53,11 +55,26 @@ const POSTGRES_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Delay allowed to a connection that checks whether the server is up.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Name of the environment variable of the XDG base directory specification that holds the
+/// user's cache directory.
+const XDG_CACHE_HOME_VARIABLE: &str = "XDG_CACHE_HOME";
+
+/// Default servers directory, shared by every project of the machine: `$XDG_CACHE_HOME/sptesting`
+/// when `xdg_cache_home` is set, non-empty and absolute, otherwise `$HOME/.cache/sptesting`
+/// (on macOS too), otherwise `None`.
+fn user_cache_servers_dir(xdg_cache_home: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    xdg_cache_home
+        .map(Path::new)
+        .filter(|cache| cache.is_absolute())
+        .map(|cache| cache.join("sptesting"))
+        .or_else(|| home.map(|home| home.join(".cache").join("sptesting")))
+}
+
 /// Directory of sptesting in the cargo target directory: `target/sptesting`.
 ///
 /// The target directory is the ancestor of the test binary that holds `CACHEDIR.TAG`, which
 /// cargo writes at its root (custom `--target-dir` and target triples included).
-pub(crate) fn default_servers_dir() -> Result<PathBuf> {
+fn target_servers_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|source| ScenarioError::Io {
         path: PathBuf::from("<current executable>"),
         source,
@@ -69,7 +86,8 @@ pub(crate) fn default_servers_dir() -> Result<PathBuf> {
 }
 
 /// Servers directory of a project: `SPTESTING_SERVERS_DIR` when it is set, otherwise
-/// `configured` (the `servers_dir` of its `sptesting.toml`, absolute), otherwise
+/// `configured` (the `servers_dir` of its `sptesting.toml`, absolute), otherwise the cache
+/// directory of the user (`$XDG_CACHE_HOME/sptesting` or `~/.cache/sptesting`), otherwise
 /// `target/sptesting`.
 pub(crate) fn servers_dir(configured: Option<&Path>) -> Result<PathBuf> {
     let cwd = std::env::current_dir().map_err(io_error(Path::new("<current directory>")))?;
@@ -77,6 +95,7 @@ pub(crate) fn servers_dir(configured: Option<&Path>) -> Result<PathBuf> {
         std::env::var_os(SERVERS_DIR_VARIABLE).as_deref(),
         configured,
         &cwd,
+        std::env::var_os(XDG_CACHE_HOME_VARIABLE).as_deref(),
         home_dir().as_deref(),
     )
 }
@@ -86,6 +105,7 @@ fn choose_servers_dir(
     variable: Option<&OsStr>,
     configured: Option<&Path>,
     cwd: &Path,
+    xdg_cache_home: Option<&OsStr>,
     home: Option<&Path>,
 ) -> Result<PathBuf> {
     match (variable.filter(|value| !value.is_empty()), configured) {
@@ -96,7 +116,9 @@ fn choose_servers_dir(
             }
         }),
         (None, Some(configured)) => Ok(configured.to_path_buf()),
-        (None, None) => default_servers_dir(),
+        (None, None) => {
+            user_cache_servers_dir(xdg_cache_home, home).map_or_else(target_servers_dir, Ok)
+        }
     }
 }
 
@@ -161,7 +183,7 @@ pub(crate) fn join<T>(
 }
 
 /// URL (superuser, `postgres` database) of the embedded Postgres server, installed and started
-/// if needed. Its files are under `postgres` in the servers directory (`target/sptesting` by
+/// if needed. Its files are under `postgres` in the servers directory (`~/.cache/sptesting` by
 /// default; see `servers_dir` in `sptesting.toml` and `SPTESTING_SERVERS_DIR`; the
 /// `sptesting.toml` is the one found from the current directory upwards), and it is shared by
 /// every test process that uses this directory.
@@ -454,22 +476,58 @@ mod tests {
             variable.map(OsStr::new),
             configured.map(Path::new),
             Path::new(CWD),
+            None,
             Some(Path::new(HOME)),
         )
     }
 
+    fn choose_default(xdg: Option<&str>, home: Option<&str>) -> Result<PathBuf> {
+        choose_servers_dir(
+            None,
+            None,
+            Path::new(CWD),
+            xdg.map(OsStr::new),
+            home.map(Path::new),
+        )
+    }
+
     #[test]
-    fn without_configuration_the_servers_are_under_the_target_directory() -> Result<()> {
-        let default = default_servers_dir()?;
-        assert_eq!(choose(None, None)?, default);
-        assert_eq!(choose(Some(""), None)?, default);
-        assert_eq!(default.file_name(), Some(OsStr::new("sptesting")));
+    fn without_configuration_the_servers_are_in_the_cache_directory_of_the_user() -> Result<()> {
+        let home_cache = PathBuf::from("/home/dev/.cache/sptesting");
+        assert_eq!(choose(None, None)?, home_cache);
+        assert_eq!(choose(Some(""), None)?, home_cache);
+        assert_eq!(
+            choose_default(Some("/var/cache/dev"), Some(HOME))?,
+            PathBuf::from("/var/cache/dev/sptesting")
+        );
+        assert_eq!(
+            choose_default(Some("/var/cache/dev"), None)?,
+            PathBuf::from("/var/cache/dev/sptesting")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_or_relative_xdg_cache_home_falls_back_to_the_home_directory() -> Result<()> {
+        let home_cache = PathBuf::from("/home/dev/.cache/sptesting");
+        assert_eq!(choose_default(Some(""), Some(HOME))?, home_cache);
+        assert_eq!(choose_default(Some("cache"), Some(HOME))?, home_cache);
+        assert_eq!(choose_default(None, Some(HOME))?, home_cache);
+        Ok(())
+    }
+
+    #[test]
+    fn without_xdg_cache_home_nor_home_the_servers_are_under_the_target_directory() -> Result<()> {
+        let target = target_servers_dir()?;
+        assert_eq!(choose_default(None, None)?, target);
+        assert_eq!(choose_default(Some(""), None)?, target);
+        assert_eq!(target.file_name(), Some(OsStr::new("sptesting")));
         assert!(
-            default
+            target
                 .parent()
                 .is_some_and(|target| target.join("CACHEDIR.TAG").is_file()),
             "{}",
-            default.display()
+            target.display()
         );
         Ok(())
     }
@@ -506,7 +564,13 @@ mod tests {
 
     #[test]
     fn the_variable_needs_a_home_directory_for_a_home_path() {
-        let result = choose_servers_dir(Some(OsStr::new("~/servers")), None, Path::new(CWD), None);
+        let result = choose_servers_dir(
+            Some(OsStr::new("~/servers")),
+            None,
+            Path::new(CWD),
+            None,
+            None,
+        );
         assert!(matches!(
             result,
             Err(ScenarioError::InvalidServersDirVariable { .. })
