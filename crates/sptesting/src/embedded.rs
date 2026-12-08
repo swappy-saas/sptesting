@@ -209,35 +209,88 @@ async fn start_postgres(servers: PathBuf) -> Result<String> {
         Err(error) => return Err(io_error(&password_file)(error)),
     };
     let data_dir = directory.join("data");
-    if let Some(port) = running_port(&data_dir) {
-        let url = server_url(&password, port);
-        if is_reachable(&url).await {
+    if running_pid(&data_dir).is_some_and(process_is_alive) {
+        // A live server may be in use by other processes: it is never reinstalled, only waited
+        // for.
+        let url = wait_for_running_server(&data_dir, &password).await?;
+        drop(lock);
+        return Ok(url);
+    }
+    let settings = || postgres_settings(&directory, &password);
+    let mut failure = match bring_up(settings()?).await {
+        Ok(url) => {
             drop(lock);
             return Ok(url);
         }
-    }
-    match bring_up(postgres_settings(&directory, &password)?).await {
-        Ok(url) => {
-            drop(lock);
-            Ok(url)
-        }
-        Err(error) => {
-            // Files left by an earlier run (a restored build cache, an interrupted install) may
-            // be incomplete: no server is reachable here, so start again from scratch.
-            warn!(%error, "sptesting: embedded Postgres failed to start, reinstalling it");
-            for stale in [directory.join("install"), directory.join("data")] {
-                match fs::remove_dir_all(&stale) {
-                    Err(source) if source.kind() != io::ErrorKind::NotFound => {
-                        return Err(io_error(&stale)(source));
-                    }
-                    _ => {}
-                }
+        Err(error) => error,
+    };
+    // Files left by an earlier run (a restored build cache, an interrupted install) may be
+    // unusable, and no server is running from them: remove the installation, then the data.
+    for stale in [directory.join("install"), data_dir] {
+        warn!(
+            %failure,
+            path = %stale.display(),
+            "sptesting: embedded Postgres failed to start, removing its files and retrying"
+        );
+        match fs::remove_dir_all(&stale) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                return Err(io_error(&stale)(source));
             }
-            let url = bring_up(postgres_settings(&directory, &password)?).await?;
-            drop(lock);
-            Ok(url)
+            _ => {}
+        }
+        match bring_up(settings()?).await {
+            Ok(url) => {
+                drop(lock);
+                return Ok(url);
+            }
+            Err(error) => failure = error,
         }
     }
+    Err(failure)
+}
+
+/// Attempts to reach a server that is running (its process is alive) but not answering yet.
+const REACH_ATTEMPTS: u32 = 10;
+const REACH_PAUSE: Duration = Duration::from_millis(500);
+
+async fn wait_for_running_server(data_dir: &Path, password: &str) -> Result<String> {
+    for _ in 0..REACH_ATTEMPTS {
+        if let Some(port) = running_port(data_dir) {
+            let url = server_url(password, port);
+            if is_reachable(&url).await {
+                return Ok(url);
+            }
+        }
+        tokio::time::sleep(REACH_PAUSE).await;
+    }
+    Err(ScenarioError::EmbeddedPostgres {
+        message: format!(
+            "the Postgres server of {} is running but does not accept connections; it was left untouched, stop it or retry",
+            data_dir.display()
+        ),
+    })
+}
+
+/// Process id of the server whose `postmaster.pid` is in `data_dir` (its first line).
+fn running_pid(data_dir: &Path) -> Option<u32> {
+    fs::read_to_string(data_dir.join("postmaster.pid"))
+        .ok()?
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Is there a live process with this id? (`kill -0`: nothing is sent.)
+fn process_is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn postgres_settings(directory: &Path, password: &str) -> Result<Settings> {
@@ -559,6 +612,33 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    /// A `postmaster.pid` of a live process whose server does not answer: nothing is removed
+    /// and the error says so.
+    #[test]
+    fn a_live_but_unreachable_server_is_never_reinstalled() -> Result<()> {
+        let servers = tempdir::Dir::new()?;
+        let data = servers.path().join("postgres").join("data");
+        fs::create_dir_all(&data).map_err(io_error(&data))?;
+        let witness = data.join("witness");
+        fs::write(&witness, "kept").map_err(io_error(&witness))?;
+        let pid_file = data.join("postmaster.pid");
+        let pid = std::process::id();
+        fs::write(&pid_file, format!("{pid}\n{}\n0\n1\n", data.display()))
+            .map_err(io_error(&pid_file))?;
+        let directory = servers.path().to_path_buf();
+        let result = join(
+            on_own_runtime(move || start_postgres(directory)),
+            |message| ScenarioError::EmbeddedPostgres { message },
+        );
+        assert!(
+            matches!(&result, Err(ScenarioError::EmbeddedPostgres { message }) if message.contains("left untouched")),
+            "{result:?}"
+        );
+        assert!(witness.is_file());
+        assert!(pid_file.is_file());
         Ok(())
     }
 
