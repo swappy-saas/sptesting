@@ -200,6 +200,39 @@ fn announce_late_loans(chat: &impl Chat, channel: &str, titles: &[&str]) -> Resu
     Ok(())
 }
 
+/// Code under test: replaces the announcement with the loans still late.
+fn refresh_announcement(
+    slack: &SlackOutbox,
+    channel: &str,
+    ts: &str,
+    titles: &[&str],
+) -> Result<(), String> {
+    let text = format!("Late loans: {}", titles.join(", "));
+    slack
+        .update(channel, ts, &text, None)
+        .map_err(|failure| failure.error)
+}
+
+#[scenario("library/services")]
+async fn slack_messages_are_updated_in_place(ctx: ScenarioContext) -> TestResult {
+    announce_late_loans(ctx.slack(), "#loans", &["Earthsea"])?;
+    let ts = ctx.slack().posted_in("#loans")[0].ts.clone();
+    refresh_announcement(ctx.slack(), "#loans", &ts, &["Tombs"])?;
+    assert_eq!(
+        ctx.slack().posted_in("#loans")[0].message.text,
+        "Late loans: Tombs"
+    );
+    assert_eq!(ctx.slack().posted().len(), 2);
+    assert_eq!(ctx.slack().updates().len(), 1);
+    assert_eq!(ctx.slack().updates()[0].previous_text, "Late loans");
+    assert_eq!(
+        refresh_announcement(ctx.slack(), "#loans", "1.000001", &[]),
+        Err("message_not_found".to_owned())
+    );
+    assert_eq!(ctx.slack().rejected().len(), 1);
+    Ok(())
+}
+
 #[scenario("library/services")]
 async fn slack_messages_are_recorded_with_their_thread(ctx: ScenarioContext) -> TestResult {
     announce_late_loans(ctx.slack(), "#loans", &["Earthsea", "Tombs"])?;

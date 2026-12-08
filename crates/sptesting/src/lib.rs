@@ -101,7 +101,7 @@ pub use s3::{S3Object, S3Store};
 pub use schema::Schema;
 pub use server::READER_ROLE;
 pub use sftp::{SftpError, SftpOperation, SftpStore};
-pub use slack::{SlackFailure, SlackMessage, SlackOutbox, SlackPost};
+pub use slack::{SlackFailure, SlackMessage, SlackOutbox, SlackPost, SlackUpdateRecord};
 pub use sptesting_macros::{ScenarioRefs, scenario};
 pub use valkey::VALKEY_BIN_VARIABLE;
 

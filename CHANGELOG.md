@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.2
+
+### Added
+
+- **`SlackOutbox::update(channel, ts, text, blocks)`**, the equivalent of Slack's `chat.update`:
+  replaces the text (and, when `blocks` is given, the Block Kit blocks) of a message already
+  posted, which keeps its timestamp and its thread. It fails with
+  `SlackFailure::new("message_not_found")` when the channel holds no message `ts`, and the
+  failures set by `fail_channel` and `fail_next` apply to it like to `post`.
+- `SlackOutbox::updates()`: the journal of the modifications accepted, as `SlackUpdateRecord {
+  channel, ts, previous_text, text }`.
+
+### Changed
+
+- `SlackOutbox::posted()` and `posted_in()` return the current state of the messages: the text
+  of a modified message is the new one.
+- `SlackOutbox::rejected()` also lists the modifications refused (as a `SlackMessage` with the
+  new text and blocks), and `clear()` also forgets the journal of the modifications.
+
 ## 0.6.1
 
 ### Changed
