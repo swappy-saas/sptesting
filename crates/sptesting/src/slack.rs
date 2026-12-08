@@ -1,4 +1,4 @@
-//! In-memory Slack outbox of a test (`chat.postMessage`).
+//! In-memory Slack outbox of a test (`chat.postMessage` and `chat.update`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,6 +24,18 @@ pub struct SlackPost {
     pub message: SlackMessage,
 }
 
+/// Modification of a published message (`chat.update`), as recorded by the [`SlackOutbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackUpdateRecord {
+    pub channel: String,
+    /// Timestamp of the message that was modified.
+    pub ts: String,
+    /// Text of the message before the modification.
+    pub previous_text: String,
+    /// Text of the message after the modification.
+    pub text: String,
+}
+
 /// Refusal of a message by the Slack API: its error code, e.g. `channel_not_found`,
 /// `not_in_channel`, `is_archived` or `ratelimited`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -45,13 +57,24 @@ struct Outbox {
     /// Messages accepted so far (cleared ones included), which numbers the timestamps.
     accepted: u64,
     posted: Vec<SlackPost>,
+    updates: Vec<SlackUpdateRecord>,
     rejected: Vec<(SlackMessage, SlackFailure)>,
     failing_channels: BTreeMap<String, SlackFailure>,
     next_failures: VecDeque<SlackFailure>,
 }
 
-/// In-memory Slack outbox of a test: records every message the code under test posts, and
-/// refuses the ones the test asked to fail.
+impl Outbox {
+    /// Failure the test asked for the next call on `channel`: the queued one, otherwise the
+    /// one of the channel.
+    fn simulated_failure(&mut self, channel: &str) -> Option<SlackFailure> {
+        self.next_failures
+            .pop_front()
+            .or_else(|| self.failing_channels.get(channel).cloned())
+    }
+}
+
+/// In-memory Slack outbox of a test: records every message the code under test posts or
+/// modifies, and refuses the ones the test asked to fail.
 ///
 /// Every test gets its own outbox (`ctx.slack()`). Clones share the same content, so the code
 /// under test can hold a clone (behind the application's own Slack client trait) while the test
@@ -74,11 +97,7 @@ impl SlackOutbox {
     /// `1000000000.000001`, `1000000000.000002`…
     pub fn post(&self, message: SlackMessage) -> Result<String, SlackFailure> {
         let mut outbox = self.outbox();
-        let failure = outbox
-            .next_failures
-            .pop_front()
-            .or_else(|| outbox.failing_channels.get(&message.channel).cloned());
-        if let Some(failure) = failure {
+        if let Some(failure) = outbox.simulated_failure(&message.channel) {
             outbox.rejected.push((message, failure.clone()));
             return Err(failure);
         }
@@ -95,6 +114,61 @@ impl SlackOutbox {
         Ok(ts)
     }
 
+    /// Modifies the message `ts` of `channel` (`chat.update`): replaces its text and, when
+    /// `blocks` is given, its Block Kit blocks (without `blocks`, the message keeps its
+    /// current ones, as the Slack API does). The message keeps its timestamp and its thread.
+    ///
+    /// Fails with the failure set by [`SlackOutbox::fail_next`] or
+    /// [`SlackOutbox::fail_channel`], in that order of precedence, then with
+    /// `message_not_found` when `channel` holds no message `ts`. A refused modification is
+    /// listed by [`SlackOutbox::rejected`] as a [`SlackMessage`] holding the new `text` and
+    /// `blocks`, and changes nothing.
+    pub fn update(
+        &self,
+        channel: &str,
+        ts: &str,
+        text: &str,
+        blocks: Option<Value>,
+    ) -> Result<(), SlackFailure> {
+        let mut outbox = self.outbox();
+        let failure = outbox.simulated_failure(channel).or_else(|| {
+            let found = outbox
+                .posted
+                .iter()
+                .any(|post| post.ts == ts && post.message.channel == channel);
+            (!found).then(|| SlackFailure::new("message_not_found"))
+        });
+        if let Some(failure) = failure {
+            let refused = SlackMessage {
+                channel: channel.to_owned(),
+                text: text.to_owned(),
+                blocks,
+                thread_ts: None,
+            };
+            outbox.rejected.push((refused, failure.clone()));
+            return Err(failure);
+        }
+        let Outbox {
+            posted, updates, ..
+        } = &mut *outbox;
+        if let Some(post) = posted
+            .iter_mut()
+            .find(|post| post.ts == ts && post.message.channel == channel)
+        {
+            let previous_text = std::mem::replace(&mut post.message.text, text.to_owned());
+            if blocks.is_some() {
+                post.message.blocks = blocks;
+            }
+            updates.push(SlackUpdateRecord {
+                channel: channel.to_owned(),
+                ts: ts.to_owned(),
+                previous_text,
+                text: text.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Every later message to `channel` fails with `failure` (e.g. `channel_not_found`).
     pub fn fail_channel(&self, channel: &str, failure: SlackFailure) {
         self.outbox()
@@ -108,12 +182,13 @@ impl SlackOutbox {
         self.outbox().next_failures.push_back(failure);
     }
 
-    /// Messages accepted, in the order they were posted.
+    /// Messages accepted, in the order they were posted, in their current state (the text and
+    /// blocks of a message modified by [`SlackOutbox::update`] are the new ones).
     pub fn posted(&self) -> Vec<SlackPost> {
         self.outbox().posted.clone()
     }
 
-    /// Messages accepted in `channel`, in the order they were posted.
+    /// Messages accepted in `channel`, in the order they were posted, in their current state.
     pub fn posted_in(&self, channel: &str) -> Vec<SlackPost> {
         self.outbox()
             .posted
@@ -123,16 +198,22 @@ impl SlackOutbox {
             .collect()
     }
 
-    /// Messages refused, with their failure, in the order they were posted.
+    /// Modifications accepted by [`SlackOutbox::update`], in the order they were made.
+    pub fn updates(&self) -> Vec<SlackUpdateRecord> {
+        self.outbox().updates.clone()
+    }
+
+    /// Messages and modifications refused, with their failure, in the order they were attempted.
     pub fn rejected(&self) -> Vec<(SlackMessage, SlackFailure)> {
         self.outbox().rejected.clone()
     }
 
-    /// Forgets the messages posted and refused so far (the failures still to come are kept,
-    /// and timestamps keep increasing).
+    /// Forgets the messages posted, modified and refused so far (the failures still to come
+    /// are kept, and timestamps keep increasing).
     pub fn clear(&self) {
         let mut outbox = self.outbox();
         outbox.posted.clear();
+        outbox.updates.clear();
         outbox.rejected.clear();
     }
 }
@@ -200,5 +281,113 @@ mod tests {
             outbox.post(message("#loans", "5")),
             Ok("1000000000.000003".to_owned())
         );
+    }
+
+    fn record(ts: &str, previous_text: &str, text: &str) -> SlackUpdateRecord {
+        SlackUpdateRecord {
+            channel: "#loans".to_owned(),
+            ts: ts.to_owned(),
+            previous_text: previous_text.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_update_replaces_the_text_and_the_blocks_of_the_message() -> Result<(), SlackFailure> {
+        let outbox = SlackOutbox::default();
+        let original = SlackMessage {
+            blocks: Some(json!([{ "type": "divider" }])),
+            thread_ts: Some("1000000000.000001".to_owned()),
+            ..message("#loans", "2 loans")
+        };
+        outbox.post(message("#loans", "root"))?;
+        let ts = outbox.post(original)?;
+        outbox.post(message("#other", "elsewhere"))?;
+
+        let blocks = json!([{ "type": "section" }]);
+        outbox.update("#loans", &ts, "1 loan", Some(blocks.clone()))?;
+        let posted = outbox.posted_in("#loans");
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[1].ts, ts);
+        assert_eq!(posted[1].message.text, "1 loan");
+        assert_eq!(posted[1].message.blocks, Some(blocks));
+        assert_eq!(
+            posted[1].message.thread_ts.as_deref(),
+            Some("1000000000.000001")
+        );
+        assert_eq!(posted[0].message.text, "root");
+        assert_eq!(outbox.posted()[2].message.text, "elsewhere");
+        assert_eq!(outbox.updates(), [record(&ts, "2 loans", "1 loan")]);
+        assert!(outbox.rejected().is_empty());
+
+        // Without blocks, the message keeps its current ones.
+        outbox.update("#loans", &ts, "no loan", None)?;
+        assert_eq!(outbox.posted()[1].message.text, "no loan");
+        assert!(outbox.posted()[1].message.blocks.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn two_successive_updates_are_journaled_in_order() -> Result<(), SlackFailure> {
+        let outbox = SlackOutbox::default();
+        let ts = outbox.post(message("#loans", "v1"))?;
+        outbox.update("#loans", &ts, "v2", None)?;
+        outbox.update("#loans", &ts, "v3", None)?;
+        assert_eq!(
+            outbox.updates(),
+            [record(&ts, "v1", "v2"), record(&ts, "v2", "v3")]
+        );
+        assert_eq!(outbox.posted()[0].message.text, "v3");
+        outbox.clear();
+        assert!(outbox.updates().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn updating_an_unknown_message_is_refused() -> Result<(), SlackFailure> {
+        let outbox = SlackOutbox::default();
+        let ts = outbox.post(message("#loans", "v1"))?;
+        let unknown = Err(SlackFailure::new("message_not_found"));
+        assert_eq!(outbox.update("#loans", "1.000001", "v2", None), unknown);
+        // The timestamp of a message of another channel is not found either.
+        assert_eq!(outbox.update("#other", &ts, "v2", None), unknown);
+        assert_eq!(outbox.posted()[0].message.text, "v1");
+        assert!(outbox.updates().is_empty());
+        let rejected = outbox.rejected();
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected[0].0, message("#loans", "v2"));
+        assert_eq!(rejected[0].1, SlackFailure::new("message_not_found"));
+        Ok(())
+    }
+
+    #[test]
+    fn updates_follow_the_simulated_failures() -> Result<(), SlackFailure> {
+        let outbox = SlackOutbox::default();
+        let ts = outbox.post(message("#loans", "v1"))?;
+        outbox.fail_next(SlackFailure::new("ratelimited"));
+        assert_eq!(
+            outbox.update("#loans", &ts, "v2", None),
+            Err(SlackFailure::new("ratelimited"))
+        );
+        outbox.fail_channel("#loans", SlackFailure::new("is_archived"));
+        assert_eq!(
+            outbox.update("#loans", &ts, "v3", None),
+            Err(SlackFailure::new("is_archived"))
+        );
+        assert_eq!(outbox.posted()[0].message.text, "v1");
+        assert!(outbox.updates().is_empty());
+        let failures: Vec<_> = outbox
+            .rejected()
+            .into_iter()
+            .map(|(message, failure)| (message.text, failure.error))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                ("v2".to_owned(), "ratelimited".to_owned()),
+                ("v3".to_owned(), "is_archived".to_owned()),
+            ]
+        );
+        Ok(())
     }
 }

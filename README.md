@@ -713,21 +713,24 @@ async fn sends_the_overdue_notice(ctx: ScenarioContext) {
 
 ### Slack
 
-`ctx.slack()` is a `SlackOutbox` for `chat.postMessage`:
+`ctx.slack()` is a `SlackOutbox` for `chat.postMessage` and `chat.update`:
 
 | Method | Does |
 | --- | --- |
 | `post(SlackMessage { channel, text, blocks, thread_ts })` | records the message and returns its timestamp, or a `SlackFailure` |
-| `fail_channel(channel, failure)` | every later message to `channel` fails, e.g. with `SlackFailure::new("channel_not_found")` |
-| `fail_next(failure)` | the next message fails, e.g. with `SlackFailure::new("ratelimited")` |
-| `posted()` / `posted_in(channel)` | the messages accepted, with their timestamp (`SlackPost { ts, message }`) |
-| `rejected()` | the messages refused, with their `SlackFailure` |
-| `clear()` | forgets the messages recorded (timestamps keep increasing) |
+| `update(channel, ts, text, blocks)` | replaces the text (and the `blocks`, when given) of the message `ts` of `channel`, or fails with `SlackFailure::new("message_not_found")` |
+| `fail_channel(channel, failure)` | every later message or modification to `channel` fails, e.g. with `SlackFailure::new("channel_not_found")` |
+| `fail_next(failure)` | the next message or modification fails, e.g. with `SlackFailure::new("ratelimited")` |
+| `posted()` / `posted_in(channel)` | the messages accepted, with their timestamp (`SlackPost { ts, message }`), in their current state: a modified message holds its new text |
+| `updates()` | the journal of the modifications accepted (`SlackUpdateRecord { channel, ts, previous_text, text }`) |
+| `rejected()` | the messages and the modifications refused, with their `SlackFailure` (a modification as a `SlackMessage` with the new text and blocks) |
+| `clear()` | forgets the messages, modifications and refusals recorded (timestamps keep increasing) |
 
 Timestamps are deterministic and increase with each accepted message (`1000000000.000001`,
 `1000000000.000002`…), so a reply's `thread_ts` can be compared with the `ts` of its parent.
 `blocks` is the Block Kit JSON (`serde_json::Value`); a `SlackFailure` carries the error code of
-the Slack API.
+the Slack API. As with the Slack API, `update` without `blocks` keeps the blocks of the message
+(pass `Some(json!([]))` to remove them).
 
 ```rust
 // Application code.
@@ -753,6 +756,33 @@ async fn announces_late_loans_in_a_thread(ctx: ScenarioContext) {
     announce_late_loans(ctx.db(), &InMemoryChat(ctx.slack().clone())).await;
     let posts = ctx.slack().posted_in("#loans");
     assert_eq!(posts[1].message.thread_ts.as_deref(), Some(posts[0].ts.as_str()));
+}
+```
+
+To test the code that edits a message it published (`chat.update`), implement the same way the
+update method of the application's client:
+
+```rust
+// Application code.
+trait Chat {
+    fn edit(&self, channel: &str, ts: &str, text: &str) -> Result<(), String>;
+}
+
+// Test code.
+impl Chat for InMemoryChat {
+    fn edit(&self, channel: &str, ts: &str, text: &str) -> Result<(), String> {
+        self.0.update(channel, ts, text, None).map_err(|failure| failure.error)
+    }
+}
+
+#[scenario("shelf")]
+async fn refreshes_the_late_loans_announcement(ctx: ScenarioContext) {
+    refresh_announcement(ctx.db(), &InMemoryChat(ctx.slack().clone())).await;
+    // `posted()` holds the current text; `updates()` holds the history.
+    assert_eq!(ctx.slack().posted_in("#loans")[0].message.text, "1 late loan");
+    let updates = ctx.slack().updates();
+    assert_eq!(updates[0].previous_text, "2 late loans");
+    assert_eq!(updates[0].text, "1 late loan");
 }
 ```
 
