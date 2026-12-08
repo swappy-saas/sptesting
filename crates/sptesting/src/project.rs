@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::context::{Access, OpenedScenario, ScenarioContext};
 use crate::dataset::Dataset;
 use crate::diff::diff;
-use crate::embedded::embedded_postgres_url;
+use crate::embedded::{embedded_postgres_url, embedded_postgres_url_in, servers_dir};
 use crate::error::{Result, ScenarioError};
 use crate::eviction::{Candidate, eviction_order};
 use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, ScenarioNode, hex};
@@ -41,6 +41,15 @@ pub fn database_url() -> Result<String> {
     match std::env::var(DATABASE_URL_VARIABLE) {
         Ok(url) => Ok(url),
         Err(_) => embedded_postgres_url(),
+    }
+}
+
+/// Like [`database_url`], with the embedded server in the servers directory configured by a
+/// project (`configured`).
+fn database_url_for(configured: Option<&Path>) -> Result<String> {
+    match std::env::var(DATABASE_URL_VARIABLE) {
+        Ok(url) => Ok(url),
+        Err(_) => embedded_postgres_url_in(&servers_dir(configured)?),
     }
 }
 
@@ -119,7 +128,10 @@ impl Project {
     /// Project whose `sptesting.toml` is in `start` or one of its parents, on the server
     /// designated by `database_url` (superuser).
     pub fn open(start: &Path, database_url: &str) -> Result<Self> {
-        let config = Config::discover(start)?;
+        Self::with_config(Config::discover(start)?, database_url)
+    }
+
+    fn with_config(config: Config, database_url: &str) -> Result<Self> {
         let admin: PgConnectOptions = database_url
             .parse()
             .map_err(ScenarioError::InvalidDatabaseUrl)?;
@@ -143,7 +155,9 @@ impl Project {
     /// it names is only used for administration: sptesting creates its own databases alongside
     /// it), or the embedded server when it is not set.
     pub fn from_env(start: &Path) -> Result<Self> {
-        Self::open(start, &database_url()?)
+        let config = Config::discover(start)?;
+        let url = database_url_for(config.servers_dir.as_deref())?;
+        Self::with_config(config, &url)
     }
 
     pub fn config(&self) -> &Config {
@@ -670,7 +684,7 @@ impl Project {
         let redis = if stores.redis.is_empty() {
             None
         } else {
-            Some(valkey::lease(&stores.redis).await?)
+            Some(valkey::lease(self.config.servers_dir.as_deref(), &stores.redis).await?)
         };
         let opened = self.open_database(scenario, &node.hash, access).await;
         let (database, pool) = match opened {

@@ -224,6 +224,11 @@ pub enum ScenarioError {
     ConflictingRetention { path: PathBuf },
     #[error("invalid {path}: `build_concurrency` must be at least 1")]
     InvalidBuildConcurrency { path: PathBuf },
+    #[error("invalid SPTESTING_SERVERS_DIR \"{value}\": expected {expected}")]
+    InvalidServersDirVariable {
+        value: String,
+        expected: &'static str,
+    },
     #[error(
         "cannot locate the cargo target directory from the test binary {exe}: the embedded servers keep their files under it"
     )]

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.1
+
+### Added
+
+- **`servers_dir`** in `sptesting.toml`, and the **`SPTESTING_SERVERS_DIR`** environment
+  variable (which takes precedence): the directory of the servers and binaries that sptesting
+  launches (embedded Postgres, Valkey), by default `target/sptesting`. It accepts an absolute
+  path, a path starting with `~/` or a path relative to the `sptesting.toml` (relative to the
+  current directory for the variable). Projects and git worktrees that name the same directory
+  share one embedded Postgres server, its binaries and the Valkey download, instead of one
+  copy of each per `target/`; the templates of that server are shared as well, since they are
+  named after the hash of their content.
+- `Config::servers_dir` and `SERVERS_DIR_VARIABLE`.
+
+### Changed
+
+- `embedded_postgres_url()` keeps one server URL per servers directory instead of one per
+  process; without a project loaded, it reads the `servers_dir` of the `sptesting.toml` found
+  from the current directory upwards.
+
 ## 0.5.0
 
 ### Added

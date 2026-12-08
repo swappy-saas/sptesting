@@ -37,6 +37,7 @@ struct RawConfig {
     min_age: Option<String>,
     max_cache_size: Option<String>,
     build_concurrency: Option<usize>,
+    servers_dir: Option<PathBuf>,
 }
 
 /// Resolved configuration: all paths are absolute.
@@ -60,6 +61,9 @@ pub struct Config {
     /// Maximum number of templates built at the same time (at least 1; by default the number of
     /// CPUs, at most 8).
     pub build_concurrency: usize,
+    /// Directory of the servers and binaries that sptesting launches (embedded Postgres,
+    /// Valkey), as an absolute path; `None` for `target/sptesting`.
+    pub servers_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -138,6 +142,15 @@ impl Config {
             path: root.to_path_buf(),
             source,
         })?;
+        let servers_dir = raw
+            .servers_dir
+            .as_deref()
+            .map(|value| {
+                resolve_path(value, &root, home_dir().as_deref()).map_err(|problem| {
+                    invalid("servers_dir", &value.to_string_lossy(), problem.expected())
+                })
+            })
+            .transpose()?;
         Ok(Self {
             schema: root.join(raw.schema),
             scenarios: root.join(raw.scenarios),
@@ -146,9 +159,52 @@ impl Config {
             min_age,
             max_cache_size,
             build_concurrency,
+            servers_dir,
             root,
         })
     }
+}
+
+/// Why a path setting cannot be resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathProblem {
+    Empty,
+    NoHome,
+}
+
+impl PathProblem {
+    pub(crate) fn expected(self) -> &'static str {
+        match self {
+            Self::Empty => PATH_EXPECTED,
+            Self::NoHome => "a path that does not start with `~/` (the HOME variable is not set)",
+        }
+    }
+}
+
+const PATH_EXPECTED: &str =
+    "an absolute path, a path starting with `~/` or a path relative to the base directory";
+
+/// The user's home directory (`HOME`).
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Absolute path for a setting: `value` itself when absolute, under `home` when it starts with
+/// `~/`, otherwise relative to `base`.
+pub(crate) fn resolve_path(
+    value: &Path,
+    base: &Path,
+    home: Option<&Path>,
+) -> std::result::Result<PathBuf, PathProblem> {
+    if value.as_os_str().is_empty() {
+        return Err(PathProblem::Empty);
+    }
+    if let Ok(rest) = value.strip_prefix("~") {
+        return home.map(|home| home.join(rest)).ok_or(PathProblem::NoHome);
+    }
+    Ok(base.join(value))
 }
 
 /// Reads a file, reporting its path on error.
@@ -200,6 +256,32 @@ fn parse_size(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_absolute_home_relative_or_relative_to_the_base() {
+        let base = Path::new("/work/project");
+        let home = Path::new("/home/dev");
+        let resolve = |value: &str| resolve_path(Path::new(value), base, Some(home));
+        assert_eq!(resolve("/srv/servers"), Ok(PathBuf::from("/srv/servers")));
+        assert_eq!(
+            resolve("~/.cache/sptesting"),
+            Ok(PathBuf::from("/home/dev/.cache/sptesting"))
+        );
+        assert_eq!(
+            resolve("servers/dir"),
+            Ok(PathBuf::from("/work/project/servers/dir"))
+        );
+        assert_eq!(resolve("~other"), Ok(PathBuf::from("/work/project/~other")));
+        assert_eq!(resolve(""), Err(PathProblem::Empty));
+        assert_eq!(
+            resolve_path(Path::new("~/servers"), base, None),
+            Err(PathProblem::NoHome)
+        );
+        assert_eq!(
+            resolve_path(Path::new("servers"), base, None),
+            Ok(PathBuf::from("/work/project/servers"))
+        );
+    }
 
     #[test]
     fn durations_are_parsed_with_their_unit() {

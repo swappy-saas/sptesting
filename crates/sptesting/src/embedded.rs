@@ -1,14 +1,19 @@
-//! Servers run by sptesting itself, with their files under the cargo target directory
-//! (`target/sptesting/`): the embedded Postgres server used when `DATABASE_URL` is not set, and
-//! the downloads they need.
+//! Servers run by sptesting itself, with their files in the servers directory: the embedded
+//! Postgres server used when `DATABASE_URL` is not set, and the downloads they need.
+//!
+//! The servers directory is `target/sptesting` in the cargo target directory, unless the
+//! `servers_dir` key of `sptesting.toml` or the `SPTESTING_SERVERS_DIR` variable (which wins)
+//! names another one.
 //!
 //! The embedded Postgres server is shared by every test process of the machine that uses the
-//! same target directory: the first one installs and starts it under a file lock, the others
-//! find it running and connect to it. It keeps running after the tests (like a Postgres server
-//! in a container); `pg_ctl stop -D target/sptesting/postgres/data` stops it, and the next test
-//! process starts it again.
+//! same servers directory, whichever project or checkout it belongs to: the first one installs
+//! and starts it under a file lock, the others find it running and connect to it. It keeps
+//! running after the tests (like a Postgres server in a container);
+//! `pg_ctl stop -D <servers dir>/postgres/data` stops it, and the next test process starts it
+//! again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read as _};
@@ -24,8 +29,13 @@ use sha2::{Digest, Sha256};
 use sqlx::{ConnectOptions, Connection};
 use tracing::info;
 
+use crate::config::{Config, home_dir, resolve_path};
 use crate::error::{Result, ScenarioError};
 use crate::graph::hex;
+
+/// Environment variable naming the servers directory; it takes precedence over `servers_dir`
+/// in `sptesting.toml`. A relative path is relative to the current directory.
+pub const SERVERS_DIR_VARIABLE: &str = "SPTESTING_SERVERS_DIR";
 
 /// Version of the embedded Postgres server (binaries of the `postgresql_embedded` crate).
 const POSTGRES_VERSION: &str = "=18.7.0";
@@ -47,7 +57,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// The target directory is the ancestor of the test binary that holds `CACHEDIR.TAG`, which
 /// cargo writes at its root (custom `--target-dir` and target triples included).
-pub(crate) fn sptesting_dir() -> Result<PathBuf> {
+pub(crate) fn default_servers_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|source| ScenarioError::Io {
         path: PathBuf::from("<current executable>"),
         source,
@@ -56,6 +66,51 @@ pub(crate) fn sptesting_dir() -> Result<PathBuf> {
         .find(|directory| directory.join("CACHEDIR.TAG").is_file())
         .map(|target| target.join("sptesting"))
         .ok_or(ScenarioError::TargetDirNotFound { exe })
+}
+
+/// Servers directory of a project: `SPTESTING_SERVERS_DIR` when it is set, otherwise
+/// `configured` (the `servers_dir` of its `sptesting.toml`, absolute), otherwise
+/// `target/sptesting`.
+pub(crate) fn servers_dir(configured: Option<&Path>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(io_error(Path::new("<current directory>")))?;
+    choose_servers_dir(
+        std::env::var_os(SERVERS_DIR_VARIABLE).as_deref(),
+        configured,
+        &cwd,
+        home_dir().as_deref(),
+    )
+}
+
+/// [`servers_dir`] with its inputs: an empty `variable` counts as unset.
+fn choose_servers_dir(
+    variable: Option<&OsStr>,
+    configured: Option<&Path>,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf> {
+    match (variable.filter(|value| !value.is_empty()), configured) {
+        (Some(value), _) => resolve_path(Path::new(value), cwd, home).map_err(|problem| {
+            ScenarioError::InvalidServersDirVariable {
+                value: value.to_string_lossy().into_owned(),
+                expected: problem.expected(),
+            }
+        }),
+        (None, Some(configured)) => Ok(configured.to_path_buf()),
+        (None, None) => default_servers_dir(),
+    }
+}
+
+/// `servers_dir` of the `sptesting.toml` found from the current directory upwards, if any.
+fn servers_dir_from_current_directory() -> Result<Option<PathBuf>> {
+    if std::env::var_os(SERVERS_DIR_VARIABLE).is_some_and(|value| !value.is_empty()) {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir().map_err(io_error(Path::new("<current directory>")))?;
+    match Config::discover(&cwd) {
+        Ok(config) => Ok(config.servers_dir),
+        Err(ScenarioError::ConfigNotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ScenarioError + '_ {
@@ -106,18 +161,28 @@ pub(crate) fn join<T>(
 }
 
 /// URL (superuser, `postgres` database) of the embedded Postgres server, installed and started
-/// if needed. Its files are under `target/sptesting/postgres`, and it is shared by every test
-/// process that uses this target directory.
+/// if needed. Its files are under `postgres` in the servers directory (`target/sptesting` by
+/// default; see `servers_dir` in `sptesting.toml` and `SPTESTING_SERVERS_DIR`; the
+/// `sptesting.toml` is the one found from the current directory upwards), and it is shared by
+/// every test process that uses this directory.
 pub fn embedded_postgres_url() -> Result<String> {
-    static URL: Mutex<Option<String>> = Mutex::new(None);
-    let mut url = URL.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(url) = url.as_ref() {
+    let configured = servers_dir_from_current_directory()?;
+    embedded_postgres_url_in(&servers_dir(configured.as_deref())?)
+}
+
+/// URL of the embedded Postgres server of the servers directory `servers`, started if needed.
+pub(crate) fn embedded_postgres_url_in(servers: &Path) -> Result<String> {
+    static URLS: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+    let mut urls = URLS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(url) = urls.get(servers) {
         return Ok(url.clone());
     }
-    let started = join(on_own_runtime(start_postgres), |message| {
-        ScenarioError::EmbeddedPostgres { message }
-    })?;
-    *url = Some(started.clone());
+    let directory = servers.to_path_buf();
+    let started = join(
+        on_own_runtime(move || start_postgres(directory)),
+        |message| ScenarioError::EmbeddedPostgres { message },
+    )?;
+    urls.insert(servers.to_path_buf(), started.clone());
     Ok(started)
 }
 
@@ -127,10 +192,10 @@ fn embedded_error(error: impl std::fmt::Display) -> ScenarioError {
     }
 }
 
-/// Reuses the server started by another process, or installs and starts it (under the lock of
-/// its directory).
-async fn start_postgres() -> Result<String> {
-    let directory = sptesting_dir()?.join("postgres");
+/// Reuses the server started by another process (of any project that shares the servers
+/// directory `servers`), or installs and starts it (under the lock of its directory).
+async fn start_postgres(servers: PathBuf) -> Result<String> {
+    let directory = servers.join("postgres");
     fs::create_dir_all(&directory).map_err(io_error(&directory))?;
     let lock = lock_file(&directory.join("lock"))?;
     let password_file = directory.join("password");
@@ -294,4 +359,190 @@ pub(crate) fn log_tail(path: &Path) -> String {
     }
     let lines: Vec<&str> = content.lines().collect();
     lines[lines.len().saturating_sub(10)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "/home/dev";
+    const CWD: &str = "/work/cwd";
+
+    fn choose(variable: Option<&str>, configured: Option<&str>) -> Result<PathBuf> {
+        choose_servers_dir(
+            variable.map(OsStr::new),
+            configured.map(Path::new),
+            Path::new(CWD),
+            Some(Path::new(HOME)),
+        )
+    }
+
+    #[test]
+    fn without_configuration_the_servers_are_under_the_target_directory() -> Result<()> {
+        let default = default_servers_dir()?;
+        assert_eq!(choose(None, None)?, default);
+        assert_eq!(choose(Some(""), None)?, default);
+        assert_eq!(default.file_name(), Some(OsStr::new("sptesting")));
+        assert!(
+            default
+                .parent()
+                .is_some_and(|target| target.join("CACHEDIR.TAG").is_file()),
+            "{}",
+            default.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_configured_directory_replaces_the_default() -> Result<()> {
+        assert_eq!(
+            choose(None, Some("/srv/sptesting"))?,
+            PathBuf::from("/srv/sptesting")
+        );
+        assert_eq!(
+            choose(Some(""), Some("/srv/sptesting"))?,
+            PathBuf::from("/srv/sptesting")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_variable_wins_over_the_configuration() -> Result<()> {
+        assert_eq!(
+            choose(Some("/tmp/servers"), Some("/srv/sptesting"))?,
+            PathBuf::from("/tmp/servers")
+        );
+        assert_eq!(
+            choose(Some("~/servers"), Some("/srv/sptesting"))?,
+            PathBuf::from("/home/dev/servers")
+        );
+        assert_eq!(
+            choose(Some("servers"), Some("/srv/sptesting"))?,
+            PathBuf::from("/work/cwd/servers")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_variable_needs_a_home_directory_for_a_home_path() {
+        let result = choose_servers_dir(Some(OsStr::new("~/servers")), None, Path::new(CWD), None);
+        assert!(matches!(
+            result,
+            Err(ScenarioError::InvalidServersDirVariable { .. })
+        ));
+    }
+
+    /// Project directory whose `sptesting.toml` sets `servers_dir` to `value`.
+    fn project_with(value: &str) -> Result<tempdir::Dir> {
+        let dir = tempdir::Dir::new()?;
+        let path = dir.path().join("sptesting.toml");
+        let content = format!(
+            "schema = \"schema.sql\"\nscenarios = \"scenarios\"\nservers_dir = {value:?}\n"
+        );
+        fs::write(&path, content).map_err(io_error(&path))?;
+        Ok(dir)
+    }
+
+    /// Minimal temporary directory (the crate has no dependency for it).
+    mod tempdir {
+        use super::*;
+
+        pub struct Dir(PathBuf);
+
+        impl Dir {
+            pub fn new() -> Result<Self> {
+                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "sptesting_servers_dir_{}_{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).map_err(io_error(&path))?;
+                Ok(Self(path))
+            }
+
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_configuration_accepts_absolute_home_and_relative_paths() -> Result<()> {
+        let absolute = project_with("/srv/sptesting")?;
+        assert_eq!(
+            Config::load(absolute.path())?.servers_dir,
+            Some(PathBuf::from("/srv/sptesting"))
+        );
+        let relative = project_with("servers/here")?;
+        assert_eq!(
+            Config::load(relative.path())?.servers_dir,
+            Some(
+                relative
+                    .path()
+                    .canonicalize()
+                    .map_err(io_error(relative.path()))?
+                    .join("servers/here")
+            )
+        );
+        if let Some(home) = home_dir() {
+            let in_home = project_with("~/.cache/sptesting")?;
+            assert_eq!(
+                Config::load(in_home.path())?.servers_dir,
+                Some(home.join(".cache/sptesting"))
+            );
+        }
+        let absent = tempdir::Dir::new()?;
+        let path = absent.path().join("sptesting.toml");
+        fs::write(
+            &path,
+            "schema = \"schema.sql\"\nscenarios = \"scenarios\"\n",
+        )
+        .map_err(io_error(&path))?;
+        assert_eq!(Config::load(absent.path())?.servers_dir, None);
+        let empty = project_with("")?;
+        assert!(matches!(
+            Config::load(empty.path()),
+            Err(ScenarioError::InvalidSetting {
+                key: "servers_dir",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    /// Projects whose `sptesting.toml` point to the same servers directory (spelled differently
+    /// in each) get the same embedded Postgres server: the second finds the first one running
+    /// and connects to it. The shared directory is the default one, where the server of the
+    /// other tests already is.
+    #[test]
+    fn projects_that_share_a_servers_dir_share_the_postgres_server() -> Result<()> {
+        let shared = default_servers_dir()?;
+        let first = project_with(&shared.to_string_lossy())?;
+        let second = project_with(&shared.join("postgres").join("..").to_string_lossy())?;
+        let dir = |project: &tempdir::Dir| {
+            Config::load(project.path())?.servers_dir.ok_or_else(|| {
+                ScenarioError::EmbeddedPostgres {
+                    message: "servers_dir is not set".to_owned(),
+                }
+            })
+        };
+        let (first_dir, second_dir) = (dir(&first)?, dir(&second)?);
+        assert_ne!(first_dir, second_dir, "spelled differently");
+        let first_url = embedded_postgres_url_in(&first_dir)?;
+        let second_url = embedded_postgres_url_in(&second_dir)?;
+        assert_eq!(first_url, second_url);
+        let password = fs::read_to_string(shared.join("postgres").join("password"))
+            .map_err(io_error(&shared))?;
+        let port = running_port(&shared.join("postgres").join("data"));
+        assert_eq!(first_url, server_url(&password, port.unwrap_or_default()));
+        Ok(())
+    }
 }

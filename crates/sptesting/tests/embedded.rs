@@ -46,3 +46,44 @@ async fn the_embedded_server_serves_scenarios() -> TestResult {
     project.purge().await?;
     Ok(())
 }
+
+/// A project whose `sptesting.toml` sets `servers_dir` to a directory that already holds the
+/// embedded server (here the default one, spelled differently) uses that server.
+#[tokio::test]
+async fn a_project_with_a_servers_dir_reuses_the_server_of_that_directory() -> TestResult {
+    if std::env::var(sptesting::DATABASE_URL_VARIABLE).is_ok() {
+        return Ok(());
+    }
+    let url = embedded_postgres_url()?;
+    let exe = std::env::current_exe()?;
+    let target = exe
+        .ancestors()
+        .find(|directory| directory.join("CACHEDIR.TAG").is_file())
+        .ok_or("no cargo target directory")?;
+    let servers_dir = target.join("sptesting").join("postgres").join("..");
+
+    let temp = common::TempProject::new(&[(
+        "library",
+        "{ pg: { libraries: { central: { name: 'Central' } } } }",
+    )])?;
+    temp.write_config(&format!(
+        "servers_dir = {:?}\n",
+        servers_dir.to_string_lossy()
+    ))?;
+    let project = temp.open()?;
+    assert_eq!(
+        project.config().servers_dir.as_deref(),
+        Some(servers_dir.as_path())
+    );
+    let opened = project
+        .open_scenario("library", Access::Mutable, None)
+        .await?;
+    let port: String = sqlx::query_scalar("SHOW port")
+        .fetch_one(opened.db())
+        .await?;
+    assert!(url.contains(&format!(":{port}/")), "{url} / {port}");
+    opened.db().close().await;
+    project.drop_copy(opened.database()).await?;
+    project.purge().await?;
+    Ok(())
+}

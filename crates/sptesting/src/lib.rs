@@ -2,12 +2,13 @@
 //!
 //! - `sptesting.toml` (looked up in the crate directory, then in its parents, typically at the
 //!   root of the workspace): `schema = "schema.sql"`, `scenarios = "scenarios"`,
-//!   `relations = "relations.jsonnet"` (optional), `retention = "24h"`, `min_age = "1h"`
-//!   and `max_cache_size = "4GB"` (all optional).
+//!   `relations = "relations.jsonnet"` (optional), `retention = "24h"`, `min_age = "1h"`,
+//!   `max_cache_size = "4GB"` and `servers_dir = "~/.cache/sptesting"` (all optional).
 //! - Postgres server: the one of `DATABASE_URL`, with a superuser connection (creation of
 //!   databases and of the read-only role, `SET ROLE`); without it, an embedded server
-//!   (`postgresql_embedded`) whose files are under `target/sptesting/postgres`, started once and
-//!   shared by the test processes of the target directory (see `embedded.rs`). The database the
+//!   (`postgresql_embedded`) whose files are under `postgres` in the servers directory
+//!   (`target/sptesting` unless `servers_dir` or `SPTESTING_SERVERS_DIR` says otherwise), started
+//!   once and shared by the test processes of that directory (see `embedded.rs`). The database the
 //!   URL names is only used for administration: sptesting creates its own databases next to it,
 //!   all prefixed with `sptesting_`. Read-only tests connect with the same identity, then switch
 //!   to the `sptesting_reader` role (NOLOGIN, created when needed) with `SET ROLE`: they can only
@@ -78,7 +79,7 @@ mod valkey;
 pub use config::Config;
 pub use context::{Access, FromId, ScenarioContext, ScenarioRefs, TestOutcome};
 pub use dataset::{Dataset, IdValue, Row, RowKey};
-pub use embedded::embedded_postgres_url;
+pub use embedded::{SERVERS_DIR_VARIABLE, embedded_postgres_url};
 pub use error::{MappingError, ReferenceError, Result, ScenarioError, StoreError, Suggestion};
 pub use graph::{NodeStatus, Plan, PlanEntry, SCHEMA_LABEL, ScenarioGraph, ScenarioNode};
 pub use project::{DATABASE_URL_VARIABLE, Project, database_url};
