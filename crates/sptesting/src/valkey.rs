@@ -1,16 +1,18 @@
 //! Valkey server of the test process, and the Redis databases leased to tests.
 //!
 //! One `valkey-server` runs per test process, on a free port of `127.0.0.1`, with its files in
-//! `target/sptesting/valkey/run/<pid>`. It is started by the first test whose scenario has a
+//! `<servers dir>/valkey/run/<pid>`. It is started by the first test whose scenario has a
 //! `redis` namespace, and stops shortly after the process exits (a shell watchdog waits for
 //! the process, since the test harness exits without running destructors). Every Redis
 //! database of a scenario is a logical database of that server leased to one test: filled from
 //! the scenario before the test, emptied (`FLUSHDB`) and returned after it.
 //!
 //! The binary is, in order: the one `SPTESTING_VALKEY_BIN` points to, or a release downloaded
-//! once into `target/sptesting/valkey/<version>-<os>-<arch>` and checked against its SHA-256:
+//! once into `<servers dir>/valkey/<version>-<os>-<arch>` and checked against its SHA-256:
 //! the official Linux builds of download.valkey.io, or the macOS builds attached by the CI of
 //! sptesting to a release of its repository (see `.github/workflows/valkey-binaries.yml`).
+//! The servers directory is `target/sptesting` unless `servers_dir` or `SPTESTING_SERVERS_DIR`
+//! says otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,7 +26,7 @@ use tokio::sync::OnceCell;
 use tracing::info;
 
 use crate::embedded::{
-    download, extract_file, io_error, join, lock_file, log_tail, on_own_runtime, sptesting_dir,
+    download, extract_file, io_error, join, lock_file, log_tail, on_own_runtime, servers_dir,
     verify_checksum,
 };
 use crate::error::{Result, ScenarioError};
@@ -109,9 +111,12 @@ impl RedisLease {
 
 /// Leases one logical database per Redis database of the scenario and fills it.
 pub(crate) async fn lease(
+    configured_servers_dir: Option<&Path>,
     databases: &BTreeMap<String, BTreeMap<String, RedisEntry>>,
 ) -> Result<RedisLease> {
-    let valkey = VALKEY.get_or_try_init(start).await?;
+    let valkey = VALKEY
+        .get_or_try_init(|| start(configured_servers_dir))
+        .await?;
     let mut lease = RedisLease {
         port: valkey.port,
         databases: BTreeMap::new(),
@@ -205,14 +210,15 @@ async fn fill(
 }
 
 /// Starts the server of the process.
-async fn start() -> Result<Valkey> {
-    let binary = valkey_binary().await.map_err(|error| match error {
+async fn start(configured_servers_dir: Option<&Path>) -> Result<Valkey> {
+    let servers = servers_dir(configured_servers_dir)?;
+    let binary = valkey_binary(&servers).await.map_err(|error| match error {
         unsupported @ ScenarioError::UnsupportedValkeyPlatform { .. } => unsupported,
         other => ScenarioError::ValkeyInstall {
             source: Box::new(other),
         },
     })?;
-    let directory = sptesting_dir()?
+    let directory = servers
         .join("valkey")
         .join("run")
         .join(std::process::id().to_string());
@@ -298,12 +304,12 @@ async fn wait_until_ready(watchdog: &mut Child, port: u16) -> std::result::Resul
 
 /// Binary of the server: `SPTESTING_VALKEY_BIN`, or the release of the platform, downloaded
 /// once.
-async fn valkey_binary() -> Result<PathBuf> {
+async fn valkey_binary(servers: &Path) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(VALKEY_BIN_VARIABLE) {
         return Ok(PathBuf::from(path));
     }
     let archive = Archive::of_platform()?;
-    let directory = sptesting_dir()?.join("valkey").join(format!(
+    let directory = servers.join("valkey").join(format!(
         "{VALKEY_VERSION}-{}-{}",
         std::env::consts::OS,
         std::env::consts::ARCH

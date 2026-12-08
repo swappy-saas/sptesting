@@ -64,6 +64,7 @@ a `pg` namespace (see [Scenario format](#scenario-format)). Version 0.5 adds the
    # min_age = "1h"                         # optional, the size cap never drops a database used more recently
    # max_cache_size = "4GB"                 # optional, cap on the size of all sptesting databases
    # build_concurrency = 8                  # optional, templates built at once, at least 1
+   # servers_dir = "~/.cache/sptesting"     # optional, where the embedded Postgres and Valkey live (default: target/sptesting)
    ```
 
 2. A schema, `tests/schema.sql`:
@@ -396,7 +397,8 @@ entries**. An entry has a `key`, exactly one of `value` (a string), `hash` (an o
 
 A test whose scenario has a `redis` namespace runs against a **real Valkey server** (Redis
 compatible): one server per test process, on a free port of `127.0.0.1`, with its files under
-`target/sptesting/valkey/`. Each database of the scenario is a logical database of that server,
+`<servers dir>/valkey/` (`target/sptesting/valkey/` by default, see
+[Embedded Postgres](#embedded-postgres)). Each database of the scenario is a logical database of that server,
 dedicated to the test: filled before the test, emptied (`FLUSHDB`) after it, even when it fails.
 Tests running at the same time never share a database. `ctx.redis_url("cache")` returns its URL
 (`redis://127.0.0.1:<port>/<db>`), for the Redis client of the application.
@@ -404,7 +406,7 @@ Tests running at the same time never share a database. `ctx.redis_url("cache")` 
 The server binary is the first of:
 
 1. the `valkey-server` (or `redis-server`) that `SPTESTING_VALKEY_BIN` names;
-2. Valkey 9.2.1, downloaded once into `target/sptesting/valkey/` and checked against its
+2. Valkey 9.2.1, downloaded once into `<servers dir>/valkey/` and checked against its
    SHA-256: on Linux (x86_64, aarch64), the official builds of
    [download.valkey.io](https://valkey.io/download/); on macOS (arm64, x86_64), builds attached to
    the `binaries-valkey-9.2.1` release of this repository by the `Valkey binaries` workflow.
@@ -441,14 +443,42 @@ local m = import 'sptesting.libsonnet';
 When `DATABASE_URL` is not set, sptesting uses its own Postgres server (PostgreSQL 18.7, from
 the [`postgresql_embedded`](https://crates.io/crates/postgresql_embedded) crate):
 
-- its binaries are downloaded once and its data lives under `target/sptesting/postgres/`;
+- its binaries are downloaded once and its data lives under `postgres/` in the **servers
+  directory**, `target/sptesting/` by default (see below);
 - it runs without durability (`fsync`, `synchronous_commit` and `full_page_writes` off):
   test data never needs to survive a crash;
-- there is one server per machine and target directory: the first test process installs and
-  starts it under a file lock, the next ones (other test binaries, later `cargo test` runs)
-  reuse it. It keeps running after the tests, like a server in a container; stop it with
-  `target/sptesting/postgres/install/18.7.0/bin/pg_ctl stop -D target/sptesting/postgres/data`
-  (the next test run starts it again), and `cargo clean` removes it with the rest of `target/`.
+- there is one server per machine and servers directory: the first test process installs and
+  starts it under a file lock, the next ones (other test binaries, later `cargo test` runs,
+  other projects or git worktrees that use the same directory) reuse it, even if another
+  checkout started it. It keeps running after the tests, like a server in a container; stop it
+  with `<servers dir>/postgres/install/18.7.0/bin/pg_ctl stop -D <servers dir>/postgres/data`
+  (the next test run starts it again). With the default directory, `cargo clean` removes it
+  with the rest of `target/`.
+
+### Servers directory
+
+By default the servers and binaries that sptesting launches (embedded Postgres, the Valkey
+download and the per-process Valkey directories) live under `target/sptesting/`, so each
+checkout of a project has its own Postgres server and its own set of templates, several GB each.
+To share them between checkouts and git worktrees, name another directory, in `sptesting.toml`:
+
+```toml
+servers_dir = "~/.cache/sptesting"
+```
+
+or with the `SPTESTING_SERVERS_DIR` environment variable, which takes precedence over the key
+(for instance in a shell profile or in the CI configuration):
+
+```sh
+SPTESTING_SERVERS_DIR=/var/cache/sptesting cargo test
+```
+
+The path is absolute, starts with `~/` (the user's home directory), or is relative: to the
+directory of `sptesting.toml` for the key, to the current directory for the variable. All the
+projects that name the same directory use the same Postgres server (the file lock guarantees
+that only one is started, whichever checkout runs first), and since templates are named after
+the hash of their content, the ones built from a checkout are reused by the others. Valkey is
+still started once per test process, its files under `valkey/run/<pid>`.
 
 `sptesting::database_url()` returns the URL the tests use (`DATABASE_URL` or the embedded
 server), and `sptesting::embedded_postgres_url()` the URL of the embedded server.

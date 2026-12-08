@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::context::{Access, OpenedScenario, ScenarioContext};
 use crate::dataset::Dataset;
 use crate::diff::diff;
-use crate::embedded::embedded_postgres_url;
+use crate::embedded::{embedded_postgres_url, embedded_postgres_url_in, servers_dir};
 use crate::error::{Result, ScenarioError};
 use crate::eviction::{Candidate, eviction_order};
 use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, ScenarioNode, hex};
@@ -27,7 +27,7 @@ use crate::scheduler::build_in_dependency_order;
 use crate::schema::{Schema, introspect};
 use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
-    is_duplicate, is_missing_database, short,
+    is_missing_database, short,
 };
 use crate::stores::Stores;
 use crate::valkey;
@@ -41,6 +41,15 @@ pub fn database_url() -> Result<String> {
     match std::env::var(DATABASE_URL_VARIABLE) {
         Ok(url) => Ok(url),
         Err(_) => embedded_postgres_url(),
+    }
+}
+
+/// Like [`database_url`], with the embedded server in the servers directory configured by a
+/// project (`configured`).
+fn database_url_for(configured: Option<&Path>) -> Result<String> {
+    match std::env::var(DATABASE_URL_VARIABLE) {
+        Ok(url) => Ok(url),
+        Err(_) => embedded_postgres_url_in(&servers_dir(configured)?),
     }
 }
 
@@ -119,7 +128,10 @@ impl Project {
     /// Project whose `sptesting.toml` is in `start` or one of its parents, on the server
     /// designated by `database_url` (superuser).
     pub fn open(start: &Path, database_url: &str) -> Result<Self> {
-        let config = Config::discover(start)?;
+        Self::with_config(Config::discover(start)?, database_url)
+    }
+
+    fn with_config(config: Config, database_url: &str) -> Result<Self> {
         let admin: PgConnectOptions = database_url
             .parse()
             .map_err(ScenarioError::InvalidDatabaseUrl)?;
@@ -143,7 +155,9 @@ impl Project {
     /// it names is only used for administration: sptesting creates its own databases alongside
     /// it), or the embedded server when it is not set.
     pub fn from_env(start: &Path) -> Result<Self> {
-        Self::open(start, &database_url()?)
+        let config = Config::discover(start)?;
+        let url = database_url_for(config.servers_dir.as_deref())?;
+        Self::with_config(config, &url)
     }
 
     pub fn config(&self) -> &Config {
@@ -465,33 +479,7 @@ impl Project {
                     .create_database_if_missing(&mut admin, &name)
                     .await?;
                 admin.close().await?;
-                let mut meta = self.server.connect(&name).await?;
-                for statement in [
-                    r#"
-                    -- sptesting:meta_schema_cache
-                    CREATE TABLE IF NOT EXISTS schema_cache (
-                        hash text PRIMARY KEY,
-                        schema jsonb NOT NULL
-                    )
-                    "#,
-                    r#"
-                    -- sptesting:meta_last_used
-                    CREATE TABLE IF NOT EXISTS last_used (
-                        hash text NOT NULL,
-                        kind text NOT NULL,
-                        used_at timestamptz NOT NULL,
-                        PRIMARY KEY (hash, kind)
-                    )
-                    "#,
-                ] {
-                    match sqlx::raw_sql(statement).execute(&mut meta).await {
-                        Ok(_) => {}
-                        // Table created at the same time by another process.
-                        Err(error) if is_duplicate(&error) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                meta.close().await?;
+                self.server.create_meta_schema(&name).await?;
                 Ok::<(), ScenarioError>(())
             })
             .await?;
@@ -670,7 +658,7 @@ impl Project {
         let redis = if stores.redis.is_empty() {
             None
         } else {
-            Some(valkey::lease(&stores.redis).await?)
+            Some(valkey::lease(self.config.servers_dir.as_deref(), &stores.redis).await?)
         };
         let opened = self.open_database(scenario, &node.hash, access).await;
         let (database, pool) = match opened {
