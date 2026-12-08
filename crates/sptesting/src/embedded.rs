@@ -443,6 +443,22 @@ mod tests {
         Ok(dir)
     }
 
+    /// Stops the server of a servers directory (the test's own: it must not outlive its files).
+    fn stop_postgres(servers: &Path) {
+        let data = servers.join("postgres").join("data");
+        let _ = std::process::Command::new(
+            servers
+                .join("postgres")
+                .join("install")
+                .join(POSTGRES_VERSION.trim_start_matches('='))
+                .join("bin")
+                .join("pg_ctl"),
+        )
+        .args(["stop", "-m", "immediate", "-D"])
+        .arg(data)
+        .output();
+    }
+
     /// Minimal temporary directory (the crate has no dependency for it).
     mod tempdir {
         use super::*;
@@ -518,15 +534,14 @@ mod tests {
         Ok(())
     }
 
-    /// Projects whose `sptesting.toml` point to the same servers directory (spelled differently
-    /// in each) get the same embedded Postgres server: the second finds the first one running
-    /// and connects to it. The shared directory is the default one, where the server of the
-    /// other tests already is.
+    /// Projects whose `sptesting.toml` point to the same servers directory get the same embedded
+    /// Postgres server: the first installs and starts it in the directory, the second (which
+    /// does not go through the in-process cache) finds it running and connects to it.
     #[test]
     fn projects_that_share_a_servers_dir_share_the_postgres_server() -> Result<()> {
-        let shared = default_servers_dir()?;
-        let first = project_with(&shared.to_string_lossy())?;
-        let second = project_with(&shared.join("postgres").join("..").to_string_lossy())?;
+        let shared = tempdir::Dir::new()?;
+        let first = project_with(&shared.path().to_string_lossy())?;
+        let second = project_with(&shared.path().to_string_lossy())?;
         let dir = |project: &tempdir::Dir| {
             Config::load(project.path())?.servers_dir.ok_or_else(|| {
                 ScenarioError::EmbeddedPostgres {
@@ -535,14 +550,14 @@ mod tests {
             })
         };
         let (first_dir, second_dir) = (dir(&first)?, dir(&second)?);
-        assert_ne!(first_dir, second_dir, "spelled differently");
+        assert_eq!(first_dir, second_dir);
         let first_url = embedded_postgres_url_in(&first_dir)?;
-        let second_url = embedded_postgres_url_in(&second_dir)?;
-        assert_eq!(first_url, second_url);
-        let password = fs::read_to_string(shared.join("postgres").join("password"))
-            .map_err(io_error(&shared))?;
-        let port = running_port(&shared.join("postgres").join("data"));
-        assert_eq!(first_url, server_url(&password, port.unwrap_or_default()));
+        let reused = join(
+            on_own_runtime(move || start_postgres(second_dir)),
+            |message| ScenarioError::EmbeddedPostgres { message },
+        )?;
+        assert_eq!(first_url, reused);
+        stop_postgres(&first_dir);
         Ok(())
     }
 }
