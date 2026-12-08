@@ -33,7 +33,7 @@ cargo test --workspace
 ```
 
 - Without `DATABASE_URL`, the tests run on the embedded Postgres server (under
-  `target/sptesting/postgres`, or under `servers_dir` / `SPTESTING_SERVERS_DIR` when set); with it, on that server, through a **superuser** connection
+  `~/.cache/sptesting/postgres`, or under `servers_dir` / `SPTESTING_SERVERS_DIR` when set); with it, on that server, through a **superuser** connection
   (sptesting creates and drops its own `sptesting_*` databases and a read-only role).
 - The Redis tests download Valkey (Linux, macOS) or use the binary named by
   `SPTESTING_VALKEY_BIN`.

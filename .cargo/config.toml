@@ -1,0 +1,4 @@
+# The tests of this repository start real servers: keep them in `target/sptesting` of this
+# checkout, never in the cache directory of the user that other projects share.
+[env]
+SPTESTING_SERVERS_DIR = { value = "target/sptesting", relative = true, force = true }

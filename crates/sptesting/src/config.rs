@@ -62,7 +62,7 @@ pub struct Config {
     /// CPUs, at most 8).
     pub build_concurrency: usize,
     /// Directory of the servers and binaries that sptesting launches (embedded Postgres,
-    /// Valkey), as an absolute path; `None` for `target/sptesting`.
+    /// Valkey), as an absolute path; `None` for the default (`~/.cache/sptesting`).
     pub servers_dir: Option<PathBuf>,
 }
 

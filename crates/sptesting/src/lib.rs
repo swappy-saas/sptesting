@@ -7,7 +7,7 @@
 //! - Postgres server: the one of `DATABASE_URL`, with a superuser connection (creation of
 //!   databases and of the read-only role, `SET ROLE`); without it, an embedded server
 //!   (`postgresql_embedded`) whose files are under `postgres` in the servers directory
-//!   (`target/sptesting` unless `servers_dir` or `SPTESTING_SERVERS_DIR` says otherwise), started
+//!   (`~/.cache/sptesting` unless `servers_dir` or `SPTESTING_SERVERS_DIR` says otherwise), started
 //!   once and shared by the test processes of that directory (see `embedded.rs`). The database the
 //!   URL names is only used for administration: sptesting creates its own databases next to it,
 //!   all prefixed with `sptesting_`. Read-only tests connect with the same identity, then switch
