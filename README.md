@@ -71,6 +71,20 @@ a `pg` namespace (see [Scenario format](#scenario-format)). Version 0.5 adds the
    # servers_dir = "~/.cache/sptesting"     # optional, where the embedded Postgres and Valkey live (default: ~/.cache/sptesting)
    ```
 
+   The file is searched for from the directory of the test crate (fixed at compile time), then
+   in its parents. To start from another directory, set `SPTESTING_ROOT` when the test runs
+   (absolute, or relative to the current directory; the search still goes up through the
+   parents, and an empty value is ignored):
+
+   ```sh
+   SPTESTING_ROOT=/path/to/workspace cargo test
+   ```
+
+   This is for build systems with a shared cache (Buck2, for instance) that run a test binary
+   compiled in another checkout, whose directory may no longer exist. The paths of
+   `sptesting.toml` (schema, scenarios, ...) stay relative to the file that was found. If no
+   `sptesting.toml` is found from `SPTESTING_ROOT`, the error names the variable.
+
 2. A schema, `tests/schema.sql`:
 
    ```sql

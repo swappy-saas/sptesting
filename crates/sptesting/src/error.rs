@@ -199,6 +199,14 @@ pub enum MappingError {
 pub enum ScenarioError {
     #[error("sptesting.toml not found in {start} or any parent directory")]
     ConfigNotFound { start: PathBuf },
+    #[error(
+        "sptesting.toml not found in {start} or any parent directory (the search starts from \
+         the {variable} environment variable)"
+    )]
+    ConfigRootNotFound {
+        start: PathBuf,
+        variable: &'static str,
+    },
     #[error("cannot read {path}: {source}")]
     Io {
         path: PathBuf,

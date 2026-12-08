@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,6 +9,10 @@ use tracing::warn;
 use crate::error::{Result, ScenarioError};
 
 pub const CONFIG_FILE: &str = "sptesting.toml";
+
+/// Environment variable that replaces, at run time, the directory from which `sptesting.toml` is
+/// searched for (absolute, or relative to the current directory).
+pub const ROOT_VARIABLE: &str = "SPTESTING_ROOT";
 
 /// Default retention of unused templates and read-only copies.
 const DEFAULT_RETENTION: Duration = Duration::from_secs(24 * 3600);
@@ -67,17 +72,41 @@ pub struct Config {
 }
 
 impl Config {
-    /// Looks for `sptesting.toml` in `start`, then in its parents.
+    /// Looks for `sptesting.toml` in `start`, then in its parents. When `SPTESTING_ROOT` is set
+    /// and not empty, the search starts from that directory instead of `start`.
     pub fn discover(start: &Path) -> Result<Self> {
-        let mut directory = Some(start);
+        let root = std::env::var_os(ROOT_VARIABLE);
+        let cwd = if root.as_deref().is_some_and(|value| !value.is_empty()) {
+            std::env::current_dir().map_err(|source| ScenarioError::Io {
+                path: PathBuf::from("<current directory>"),
+                source,
+            })?
+        } else {
+            PathBuf::new()
+        };
+        Self::discover_with(start, root.as_deref(), &cwd)
+    }
+
+    /// [`Config::discover`] with the value of `SPTESTING_ROOT` and the current directory given.
+    fn discover_with(start: &Path, root: Option<&OsStr>, cwd: &Path) -> Result<Self> {
+        let from_variable = search_start(root, cwd);
+        let origin = from_variable.as_deref().unwrap_or(start);
+        let mut directory = Some(origin);
         while let Some(current) = directory {
             if current.join(CONFIG_FILE).is_file() {
                 return Self::load(current);
             }
             directory = current.parent();
         }
-        Err(ScenarioError::ConfigNotFound {
-            start: start.to_path_buf(),
+        Err(if from_variable.is_some() {
+            ScenarioError::ConfigRootNotFound {
+                start: origin.to_path_buf(),
+                variable: ROOT_VARIABLE,
+            }
+        } else {
+            ScenarioError::ConfigNotFound {
+                start: origin.to_path_buf(),
+            }
         })
     }
 
@@ -163,6 +192,13 @@ impl Config {
             root,
         })
     }
+}
+
+/// Directory named by `SPTESTING_ROOT` (`root`), made absolute against `cwd`; `None` when the
+/// variable is not set or empty (the search then starts from the compiled-in directory).
+fn search_start(root: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    root.filter(|value| !value.is_empty())
+        .map(|value| cwd.join(value))
 }
 
 /// Why a path setting cannot be resolved.
@@ -281,6 +317,115 @@ mod tests {
             resolve_path(Path::new("servers"), base, None),
             Ok(PathBuf::from("/work/project/servers"))
         );
+    }
+
+    /// Minimal temporary directory (the crate has no dependency for it).
+    mod tempdir {
+        use std::path::{Path, PathBuf};
+
+        pub struct Dir(PathBuf);
+
+        impl Dir {
+            pub fn new() -> std::io::Result<Self> {
+                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "sptesting_config_{}_{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path)?;
+                Ok(Self(path))
+            }
+
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    /// Project directory with a `sptesting.toml` and a `crate/src` below it.
+    fn project_dir() -> Result<tempdir::Dir, Box<dyn std::error::Error>> {
+        let dir = tempdir::Dir::new()?;
+        std::fs::create_dir_all(dir.path().join("crate/src"))?;
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            "schema = \"db/schema.sql\"\nscenarios = \"db/scenarios\"\n",
+        )?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn without_the_variable_the_search_keeps_the_compiled_in_start() {
+        assert_eq!(search_start(None, Path::new("/cwd")), None);
+        assert_eq!(search_start(Some(OsStr::new("")), Path::new("/cwd")), None);
+    }
+
+    #[test]
+    fn the_variable_replaces_the_start_absolute_or_relative_to_the_current_directory() {
+        let cwd = Path::new("/work/here");
+        assert_eq!(
+            search_start(Some(OsStr::new("/srv/project")), cwd),
+            Some(PathBuf::from("/srv/project"))
+        );
+        assert_eq!(
+            search_start(Some(OsStr::new("../project")), cwd),
+            Some(PathBuf::from("/work/here/../project"))
+        );
+    }
+
+    #[test]
+    fn discovery_goes_up_from_the_variable_and_resolves_paths_from_the_found_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_dir()?;
+        let root = project.path().canonicalize()?;
+        let gone = Path::new("/sptesting-gone/crate");
+        let cwd = Path::new("/elsewhere");
+
+        let from_absolute = Config::discover_with(
+            gone,
+            Some(project.path().join("crate/src").as_os_str()),
+            cwd,
+        )?;
+        assert_eq!(from_absolute.root, root);
+        assert_eq!(from_absolute.schema, root.join("db/schema.sql"));
+        assert_eq!(from_absolute.scenarios, root.join("db/scenarios"));
+
+        let from_relative = Config::discover_with(gone, Some(OsStr::new("crate")), project.path())?;
+        assert_eq!(from_relative.root, root);
+
+        let without = Config::discover_with(&project.path().join("crate/src"), None, cwd)?;
+        assert_eq!(without.root, root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_variable_without_config_names_itself_in_the_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_dir()?;
+        let empty = project.path().join("crate/src");
+        std::fs::remove_file(project.path().join(CONFIG_FILE))?;
+        let Err(error) =
+            Config::discover_with(project.path(), Some(empty.as_os_str()), Path::new("/cwd"))
+        else {
+            return Err("a configuration was found".into());
+        };
+        assert!(matches!(error, ScenarioError::ConfigRootNotFound { .. }));
+        let message = error.to_string();
+        assert!(message.contains("SPTESTING_ROOT"), "{message}");
+        assert!(message.contains(&*empty.to_string_lossy()), "{message}");
+
+        let Err(unset) = Config::discover_with(&empty, None, Path::new("/cwd")) else {
+            return Err("a configuration was found".into());
+        };
+        assert!(matches!(unset, ScenarioError::ConfigNotFound { .. }));
+        Ok(())
     }
 
     #[test]
