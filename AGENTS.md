@@ -21,7 +21,8 @@ Conventions for contributors and coding agents working on this repository.
   messages and pull requests.
 - **Never reference a third-party company, product or private project** anywhere in the
   repository: examples and fixtures use neutral domains (the test fixture is a library:
-  members, books, loans…).
+  members, books, loans…). The only exception is the public services that sptesting mocks
+  (S3, Redis, SFTP, SMTP, Firebase Cloud Messaging, Slack, Pennylane), named for what they are.
 
 ## Before pushing
 

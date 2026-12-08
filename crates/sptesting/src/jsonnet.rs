@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::dataset::json_kind;
 use crate::error::{Result, ScenarioError};
+use crate::stores::StoreNamespaces;
 
 /// Namespace of a scenario that describes Postgres rows.
 pub(crate) const PG: &str = "pg";
@@ -17,6 +18,10 @@ pub(crate) const PG: &str = "pg";
 pub(crate) const S3: &str = "s3";
 /// Namespace of a scenario that describes the entries of Redis databases.
 pub(crate) const REDIS: &str = "redis";
+/// Namespace of a scenario that describes the files of in-memory SFTP servers.
+pub(crate) const SFTP: &str = "sftp";
+/// Namespace of a scenario that describes the resources of the in-memory Pennylane API.
+pub(crate) const PENNYLANE: &str = "pennylane";
 
 /// Name under which scenarios import the helpers shipped with sptesting.
 pub(crate) const HELPERS_IMPORT: &str = "sptesting.libsonnet";
@@ -29,8 +34,7 @@ const HELPERS: &str = include_str!("sptesting.libsonnet");
 pub struct EvaluatedScenario {
     /// Tables of the `pg` namespace (an empty object when the scenario has none).
     pub pg: Value,
-    pub s3: Option<Value>,
-    pub redis: Option<Value>,
+    pub stores: StoreNamespaces,
 }
 
 /// Resolves `import 'sptesting.libsonnet'` to the helpers of sptesting, and any other import
@@ -102,8 +106,9 @@ pub fn evaluate_file(path: &Path) -> Result<Value> {
 
 /// Evaluates the scenario file `path` and splits it by namespace.
 ///
-/// The root of a scenario is an object whose only keys are `pg`, `s3` and `redis`; `pg` must be
-/// an object (the `s3` and `redis` namespaces are checked by [`crate::stores::Stores::parse`]).
+/// The root of a scenario is an object whose only keys are `pg`, `s3`, `redis`, `sftp` and
+/// `pennylane`; `pg` must be an object (the other namespaces are checked by
+/// [`crate::stores::Stores::parse`]).
 pub fn evaluate_scenario(path: &Path) -> Result<EvaluatedScenario> {
     let value = evaluate_file(path)?;
     let Value::Object(mut root) = value else {
@@ -114,7 +119,7 @@ pub fn evaluate_scenario(path: &Path) -> Result<EvaluatedScenario> {
     };
     if let Some(key) = root
         .keys()
-        .find(|key| ![PG, S3, REDIS].contains(&key.as_str()))
+        .find(|key| ![PG, S3, REDIS, SFTP, PENNYLANE].contains(&key.as_str()))
     {
         return Err(ScenarioError::UnknownNamespace {
             path: path.to_path_buf(),
@@ -133,7 +138,11 @@ pub fn evaluate_scenario(path: &Path) -> Result<EvaluatedScenario> {
     };
     Ok(EvaluatedScenario {
         pg,
-        s3: root.remove(S3),
-        redis: root.remove(REDIS),
+        stores: StoreNamespaces {
+            s3: root.remove(S3),
+            redis: root.remove(REDIS),
+            sftp: root.remove(SFTP),
+            pennylane: root.remove(PENNYLANE),
+        },
     })
 }

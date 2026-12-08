@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- **Service mocks**, in memory, without any server or port, empty at the start of every test,
+  that record every call and simulate failures: `ctx.push()` (`PushOutbox`, Firebase Cloud
+  Messaging: `send`, `fail_token`, `fail_next`, `sent`, `sent_to`, `rejected`, `clear`; failures
+  named after the FCM error codes, `PushFailure`), `ctx.mail()` (`Mailbox`, SMTP: `send` of a
+  `Mail` with recipients, bodies, attachments and headers, `fail_recipient`, `fail_next`,
+  `sent`, `sent_to`, `rejected`, `clear`; `MailFailure` with an SMTP reply code) and
+  `ctx.slack()` (`SlackOutbox`, `chat.postMessage`: `post` returning a deterministic `ts`,
+  `fail_channel`, `fail_next`, `posted`, `posted_in`, `rejected`, `clear`; `SlackFailure` with
+  a Slack API error code).
+- **`sftp` namespace**: servers of named files (`path`, `body` or `body_base64`). Every test gets
+  its own in-memory `SftpStore` filled from the scenario (`ctx.sftp()`): `read`, `write`,
+  `list`, `remove`, `rename`, `mkdir`, `exists`, `fail_next`, the journal of the operations
+  (`operations`, `SftpOperation`) and `peek` / `peek_paths`, which are not recorded.
+- **`pennylane` namespace**: collections of named JSON resources, with a given or assigned
+  integer `id`; a string `'@pennylane.<collection>.<entry>'` in a resource is replaced by the
+  id of that resource. Every test gets its own in-memory `PennylaneStore` filled from the
+  scenario (`ctx.pennylane()`): `get`, `list`, `list_where`, `create`, `update`, `delete`,
+  `fail_next`, the journal of the calls (`calls`, `PennylaneCall`) and `peek` / `peek_all`,
+  which are not recorded.
+- **References** `@sftp.<server>.<file>` (the path of the file, as a `String`) and
+  `@pennylane.<collection>.<entry>` (the id of the resource, as an integer or a `String`) for
+  `ctx.id`, `ctx.try_id` and `#[scenario_ref]`.
+- **Helpers** `m.sftp(server, file, path, body=…, body_base64=…)` and
+  `m.pennylane(collection, entry, fields)`.
+- Like `s3` and `redis`, the `sftp` and `pennylane` namespaces are not part of the hash of the
+  templates: changing them rebuilds nothing.
+
+### Changed
+
+- `ReferenceError::NotARow` has a `hint` field: what to write instead of the reference.
+- The messages of `ScenarioError::UnknownNamespace` and `ScenarioError::UnknownReference` name
+  the new namespaces.
+- New `StoreError` variants: `InvalidContainerName`, `MissingPath`, `InvalidPath`,
+  `DuplicatePath`, `PathConflict`, `InvalidId`, `DuplicateId`, `UnresolvedReference`.
+
 ## 0.5.1
 
 ### Added

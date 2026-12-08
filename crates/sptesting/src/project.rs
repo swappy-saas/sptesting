@@ -581,21 +581,18 @@ impl Project {
         Ok(dataset)
     }
 
-    /// Objects and entries of the `s3` and `redis` namespaces of a scenario (evaluated once per
-    /// process).
+    /// Content of the `s3`, `redis`, `sftp` and `pennylane` namespaces of a scenario (evaluated
+    /// once per process).
     pub(crate) fn stores(&self, scenario: &str) -> Result<Arc<Stores>> {
         if let Some(stores) = self.cache().stores.get(scenario).cloned() {
             return Ok(stores);
         }
         let node = self.graph.node(scenario)?;
         let evaluated = evaluate_scenario(&node.path)?;
-        let stores =
-            Stores::parse(evaluated.s3.as_ref(), evaluated.redis.as_ref()).map_err(|source| {
-                ScenarioError::Store {
-                    scenario: scenario.to_owned(),
-                    source: Box::new(source),
-                }
-            })?;
+        let stores = Stores::parse(&evaluated.stores).map_err(|source| ScenarioError::Store {
+            scenario: scenario.to_owned(),
+            source: Box::new(source),
+        })?;
         let stores = Arc::new(stores);
         self.cache()
             .stores
@@ -604,7 +601,7 @@ impl Project {
     }
 
     /// Opens a scenario for a test: a shared read-only copy, or a dedicated `mut` copy (to be
-    /// removed with [`Project::drop_copy`]), a fresh in-memory S3 store and, when the scenario
+    /// removed with [`Project::drop_copy`]), fresh in-memory stores and mocks and, when the scenario
     /// has Redis databases, logical databases of the Valkey server of the process (emptied by
     /// [`Project::run`]). The first call in the process runs the cleanup
     /// ([`Project::remove_unused`]).

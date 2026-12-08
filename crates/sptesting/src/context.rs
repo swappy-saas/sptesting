@@ -14,8 +14,13 @@ use uuid::Uuid;
 
 use crate::dataset::{Dataset, IdValue, Reference, parse_reference};
 use crate::error::ScenarioError;
+use crate::mail::Mailbox;
+use crate::pennylane::PennylaneStore;
 use crate::project::Project;
+use crate::push::PushOutbox;
 use crate::s3::S3Store;
+use crate::sftp::SftpStore;
+use crate::slack::SlackOutbox;
 use crate::stores::Stores;
 use crate::valkey::{self, RedisLease};
 
@@ -34,6 +39,11 @@ pub struct ScenarioContext {
     dataset: Arc<Dataset>,
     stores: Arc<Stores>,
     s3: S3Store,
+    sftp: SftpStore,
+    pennylane: PennylaneStore,
+    push: PushOutbox,
+    mail: Mailbox,
+    slack: SlackOutbox,
     redis: Option<RedisLease>,
     scenario: String,
     today: Option<NaiveDate>,
@@ -106,7 +116,9 @@ impl FromId for String {
 /// Implement it with `#[derive(ScenarioRefs)]`: each field carries the reference of a row of
 /// the scenario in `#[scenario_ref("@pg.<table>.<key>")]` and has the type of the column of that row
 /// (any [`FromId`] type), or the reference of an S3 object or a Redis entry
-/// (`@s3.<bucket>.<object>`, `@redis.<database>.<entry>`) and the type `String` (its key).
+/// (`@s3.<bucket>.<object>`, `@redis.<database>.<entry>`) and the type `String` (its key), of an
+/// SFTP file (`@sftp.<server>.<file>`) and the type `String` (its path), or of a Pennylane
+/// resource (`@pennylane.<collection>.<entry>`) and an integer type (its id).
 ///
 /// ```ignore
 /// #[derive(ScenarioRefs)]
@@ -153,6 +165,11 @@ impl ScenarioContext {
     pub(crate) fn new(opened: OpenedScenario) -> Self {
         Self {
             s3: S3Store::from_scenario(&opened.stores.s3),
+            sftp: SftpStore::from_scenario(&opened.stores.sftp),
+            pennylane: PennylaneStore::from_scenario(&opened.stores.pennylane),
+            push: PushOutbox::default(),
+            mail: Mailbox::default(),
+            slack: SlackOutbox::default(),
             pool: opened.pool,
             dataset: opened.dataset,
             stores: opened.stores,
@@ -169,9 +186,10 @@ impl ScenarioContext {
         &self.pool
     }
 
-    /// Id of the row `@pg.<table>.<key>`, in the type of the column (`i32`, `i64`, `Uuid`…), or
+    /// Id of the row `@pg.<table>.<key>`, in the type of the column (`i32`, `i64`, `Uuid`…),
     /// key of the object `@s3.<bucket>.<object>` or of the entry `@redis.<database>.<entry>`
-    /// (as a `String`).
+    /// (as a `String`), path of the file `@sftp.<server>.<file>` (as a `String`), or id of the
+    /// resource `@pennylane.<collection>.<entry>` (as an integer, or a `String`).
     ///
     /// Panics if the reference is unknown or does not convert: that is a bug in the test. See
     /// [`ScenarioContext::try_id`] for the fallible variant.
@@ -190,12 +208,27 @@ impl ScenarioContext {
         };
         let key = match parse_reference(reference)? {
             Reference::Row { .. } => None,
-            Reference::S3 { path } => Some(self.stores.s3_key(path).ok_or_else(unknown)?),
-            Reference::Redis { database, entry } => {
-                Some(self.stores.redis_key(database, entry).ok_or_else(unknown)?)
-            }
+            Reference::S3 { path } => Some(IdValue::Text(
+                self.stores.s3_key(path).ok_or_else(unknown)?.to_owned(),
+            )),
+            Reference::Redis { database, entry } => Some(IdValue::Text(
+                self.stores
+                    .redis_key(database, entry)
+                    .ok_or_else(unknown)?
+                    .to_owned(),
+            )),
+            Reference::Sftp { server, file } => Some(IdValue::Text(
+                self.stores
+                    .sftp_path(server, file)
+                    .ok_or_else(unknown)?
+                    .to_owned(),
+            )),
+            Reference::Pennylane { collection, entry } => Some(IdValue::Int(
+                self.stores
+                    .pennylane_id(collection, entry)
+                    .ok_or_else(unknown)?,
+            )),
         };
-        let key = key.map(|key| IdValue::Text(key.to_owned()));
         let id = match &key {
             Some(key) => key,
             None => self.dataset.id(reference)?.ok_or_else(unknown)?,
@@ -210,6 +243,32 @@ impl ScenarioContext {
     /// In-memory S3 store of the test, prefilled from the `s3` namespace of the scenario.
     pub fn s3(&self) -> &S3Store {
         &self.s3
+    }
+
+    /// In-memory SFTP servers of the test, prefilled from the `sftp` namespace of the scenario.
+    pub fn sftp(&self) -> &SftpStore {
+        &self.sftp
+    }
+
+    /// In-memory Pennylane API of the test, prefilled from the `pennylane` namespace of the
+    /// scenario.
+    pub fn pennylane(&self) -> &PennylaneStore {
+        &self.pennylane
+    }
+
+    /// Push notification outbox of the test, empty at the start.
+    pub fn push(&self) -> &PushOutbox {
+        &self.push
+    }
+
+    /// Mailbox of the test, empty at the start.
+    pub fn mail(&self) -> &Mailbox {
+        &self.mail
+    }
+
+    /// Slack outbox of the test, empty at the start.
+    pub fn slack(&self) -> &SlackOutbox {
+        &self.slack
     }
 
     /// URL (`redis://127.0.0.1:<port>/<db>`) of the Redis database `database` of the scenario:

@@ -1,6 +1,6 @@
 [package]
 name = "sptesting"
-description = "Rust tests against a real Postgres database (or an embedded one), an in-memory S3 store and a real Redis server, on data scenarios written in Jsonnet; Postgres data is cached as templates."
+description = "Rust tests against a real Postgres database (or an embedded one), a real Redis server and in-memory mocks of S3, SFTP, the Pennylane API, push notifications, email and Slack, on data scenarios written in Jsonnet; Postgres data is cached as templates."
 version.workspace = true
 edition.workspace = true
 repository.workspace = true

@@ -1,7 +1,8 @@
 # sptesting
 
-Rust tests against a **real Postgres database**, an **in-memory S3 store** and a **real Redis
-server**, on data **scenarios** written in [Jsonnet](https://jsonnet.org/).
+Rust tests against a **real Postgres database**, a **real Redis server** and **in-memory mocks**
+of S3, SFTP, the Pennylane API, push notifications, email and Slack, on data **scenarios**
+written in [Jsonnet](https://jsonnet.org/).
 
 > **Status: work in progress.** The API may change at any time and the crates are not
 > published on crates.io yet.
@@ -23,7 +24,9 @@ data). sptesting addresses both:
   their content: only the scenarios that changed (and their descendants) are rebuilt.
 - **Tests run on the real thing.** Real schema, real constraints, real triggers: no mocks.
 - **Nothing to install.** Without `DATABASE_URL`, sptesting runs its own Postgres server under
-  `target/`; Redis is a Valkey server it downloads and starts; S3 is an in-memory store.
+  `target/`; Redis is a Valkey server it downloads and starts; S3, SFTP, Pennylane, push
+  notifications, email and Slack are [in-memory mocks](#service-mocks), without any server or
+  port, that record what the code under test sent.
 
 ## Requirements
 
@@ -42,14 +45,15 @@ data). sptesting addresses both:
 
 ```toml
 [dev-dependencies]
-sptesting = "0.5"
+sptesting = "0.6"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 
 `sptesting` 0.2.x to 0.5.x require sqlx 0.9 (`ctx.db()` returns a sqlx 0.9 `PgPool`);
 sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
 a `pg` namespace (see [Scenario format](#scenario-format)). Version 0.5 adds the `s3` and
-`redis` namespaces and the embedded Postgres server; see [CHANGELOG.md](CHANGELOG.md).
+`redis` namespaces and the embedded Postgres server; version 0.6 adds the `sftp` and
+`pennylane` namespaces and the push, mail and Slack mocks; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -158,8 +162,15 @@ the `Debug` rendering of the error, so the body can use `?`.
 | `ctx.id::<T>("@pg.<table>.<key>")` | the id of a scenario row, as `i16`, `i32`, `i64`, `Uuid` or `String`; panics on an unknown reference |
 | `ctx.id::<String>("@s3.<bucket>.<object>")` | the key of an S3 object of the scenario |
 | `ctx.id::<String>("@redis.<database>.<entry>")` | the key of a Redis entry of the scenario |
+| `ctx.id::<String>("@sftp.<server>.<file>")` | the path of an SFTP file of the scenario |
+| `ctx.id::<i64>("@pennylane.<collection>.<entry>")` | the id of a Pennylane resource of the scenario (`i16`, `i32`, `i64` or `String`) |
 | `ctx.try_id::<T>(…)` | same as `ctx.id`, as a `Result` |
 | `ctx.s3()` | the in-memory [S3 store](#s3-namespace) of the test (`S3Store`) |
+| `ctx.sftp()` | the in-memory [SFTP servers](#sftp-namespace) of the test (`SftpStore`) |
+| `ctx.pennylane()` | the in-memory [Pennylane API](#pennylane-namespace) of the test (`PennylaneStore`) |
+| `ctx.push()` | the [push notification outbox](#push-notifications) of the test (`PushOutbox`) |
+| `ctx.mail()` | the [mailbox](#email) of the test (`Mailbox`) |
+| `ctx.slack()` | the [Slack outbox](#slack) of the test (`SlackOutbox`) |
 | `ctx.redis_url("<database>")` | `redis://127.0.0.1:<port>/<db>`, the [Redis database](#redis-namespace) of the test; panics if the scenario has no such database |
 | `ctx.try_redis_url("<database>")` | same as `ctx.redis_url`, as a `Result` |
 | `ctx.today()` | the date given by `today = "…"`, otherwise the real date (UTC) |
@@ -175,7 +186,8 @@ sptesting does not impose a clock abstraction: build your own from `ctx.today()`
 A test that needs several ids can declare them once in a struct. `#[derive(ScenarioRefs)]`
 resolves each `#[scenario_ref("@pg.<table>.<key>")]` field like `ctx.id` does (the field has the type of
 the id column: `i16`, `i32`, `i64`, `Uuid` or `String`; a `String` for the key of
-`@s3.<bucket>.<object>` or `@redis.<database>.<entry>`), and `#[scenario]` passes the struct as
+`@s3.<bucket>.<object>` or `@redis.<database>.<entry>` and for the path of
+`@sftp.<server>.<file>`; an integer for the id of `@pennylane.<collection>.<entry>`), and `#[scenario]` passes the struct as
 an optional second argument of the test:
 
 ```rust
@@ -202,19 +214,23 @@ identifier, and on a derive whose field lacks `#[scenario_ref("…")]`.
 
 ## Scenario format
 
-A scenario file must evaluate to an object whose only keys are the namespaces `pg`, `s3`
-and `redis`. Any other key at the root is an error that names the key and the scenario file:
+A scenario file must evaluate to an object whose only keys are the namespaces `pg`, `s3`,
+`redis`, `sftp` and `pennylane`. Any other key at the root is an error that names the key and
+the scenario file:
 
 ```text
-scenario tests/scenarios/shelf.jsonnet has the top-level key `authors`: the root of a scenario only holds the namespaces `pg`, `s3` and `redis`; put the tables under `pg: { … }`
+scenario tests/scenarios/shelf.jsonnet has the top-level key `authors`: the root of a scenario only holds the namespaces `pg`, `s3`, `redis`, `sftp` and `pennylane`; put the tables under `pg: { … }`
 ```
 
 - `pg`: tables and rows, loaded into Postgres and cached as templates;
 - `s3`: buckets and objects of the [in-memory S3 store](#s3-namespace) of each test;
-- `redis`: databases and entries of the [Redis databases](#redis-namespace) of each test.
+- `redis`: databases and entries of the [Redis databases](#redis-namespace) of each test;
+- `sftp`: servers and files of the [in-memory SFTP servers](#sftp-namespace) of each test;
+- `pennylane`: collections and resources of the [in-memory Pennylane API](#pennylane-namespace)
+  of each test.
 
 Every namespace is optional. Only `pg` is part of the templates and of their hash: changing the
-`s3` or `redis` data of a scenario rebuilds nothing.
+`s3`, `redis`, `sftp` or `pennylane` data of a scenario rebuilds nothing.
 
 ### `pg` namespace
 
@@ -246,9 +262,12 @@ unknown reference "@members.alice": references are namespaced, did you mean "@pg
 
 The same rules apply wherever a reference is written: scenario values, relation aliases,
 `#[scenario_ref("…")]`, `ctx.id` and `ctx.try_id`. In tests, `'@s3.<bucket>.<object>'` and
-`'@redis.<database>.<entry>'` give the key of an S3 object or of a Redis entry. A `pg` value
-cannot reference them (the rows would depend on data outside the template): write the key
-itself, for instance `$.s3.covers.earthsea.key` in the same object.
+`'@redis.<database>.<entry>'` give the key of an S3 object or of a Redis entry,
+`'@sftp.<server>.<file>'` the path of an SFTP file and `'@pennylane.<collection>.<entry>'` the
+id of a Pennylane resource. A `pg` value cannot reference them (the rows would depend on data
+outside the template): write the key or the path itself, for instance
+`$.s3.covers.earthsea.key` in the same object, or give the Pennylane resource an `id` and write
+that id.
 
 A reference in a foreign key column is checked against the referenced table. Unknown tables,
 columns and rows are reported with a "did you mean …?" suggestion.
@@ -413,6 +432,154 @@ The server binary is the first of:
 
 The server stops shortly after the test process exits.
 
+### `sftp` namespace
+
+The `sftp` namespace is an object of **servers**; a server is an object of **named files**. A
+file has an absolute `path` and a body (`body`, text, or `body_base64`, binary). Server names
+are made of letters, digits and `_`:
+
+```jsonnet
+{
+  sftp: {
+    partner: {
+      orders: { path: '/in/orders.csv', body: 'isbn;quantity\n9780000000001;2\n' },
+      logo: { path: '/in/logo.png', body_base64: 'iVBORw0KGgo=' },
+    },
+    archive: {},   // a server without files
+  },
+}
+```
+
+Every test gets its own `SftpStore` (`ctx.sftp()`): one in-memory file system per server,
+filled from the scenario, invisible to the other tests. A server named for the first time
+starts empty. Its operations mirror those of an SFTP client:
+
+| Method | Does |
+| --- | --- |
+| `read(server, path)` | the content of a file |
+| `write(server, path, body)` | writes a file, replacing it if it exists; its missing parent directories are created |
+| `list(server, directory)` | the names of the files and directories directly inside `directory`, in lexicographic order |
+| `remove(server, path)` | removes a file (its directory stays) |
+| `rename(server, from, to)` | moves a file or a directory; `to` must not exist (as with SFTP version 3) |
+| `mkdir(server, path)` | creates a directory and its missing parents |
+| `exists(server, path)` | `true` for a file or a directory |
+| `fail_next(error)` | the next operation fails with `error`, e.g. `SftpError::Failure { message }` |
+| `operations()` | every operation requested so far, in order, failed ones included (`SftpOperation`) |
+| `peek(server, path)` / `peek_paths(server)` | a file's content / all the file paths, **without** being recorded |
+
+Operations return a `Result<_, SftpError>`: `NoSuchFile`, `AlreadyExists`, `IsADirectory`,
+`NotADirectory`, `InvalidPath` (a path is absolute, without empty, `.` or `..` segments; a
+trailing `/` is ignored), or the `Failure` given to `fail_next`. Two files of a server cannot
+have the same path, nor be one inside the other. `@sftp.<server>.<file>` gives the path of a
+file.
+
+The application wraps its SFTP calls in a trait of its own and implements it on a clone of the
+store for its tests:
+
+```rust
+// Application code: the trait its SFTP client implements in production.
+trait PartnerFiles {
+    fn download(&self, path: &str) -> Result<Vec<u8>, String>;
+    fn upload(&self, path: &str, body: &[u8]) -> Result<(), String>;
+}
+
+// Test code: the same trait on the in-memory server `partner`.
+struct InMemoryPartner(SftpStore);
+
+impl PartnerFiles for InMemoryPartner {
+    fn download(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0.read("partner", path).map_err(|error| error.to_string())
+    }
+    fn upload(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        self.0.write("partner", path, body).map_err(|error| error.to_string())
+    }
+}
+
+#[scenario("shelf")]
+async fn acknowledges_the_orders(ctx: ScenarioContext) {
+    import_orders(&InMemoryPartner(ctx.sftp().clone())).await;
+    assert_eq!(ctx.sftp().peek("partner", "/out/orders.csv.ack"), Some(b"ok".to_vec()));
+}
+```
+
+### `pennylane` namespace
+
+The `pennylane` namespace is an object of **collections** (`customers`, `invoices`,
+`products`…: any name made of letters, digits and `_`); a collection is an object of **named
+resources**, each a JSON object. A resource may fix its integer `id`; the others get, in the
+order of their names, the smallest positive ids their collection does not use. A string
+`'@pennylane.<collection>.<entry>'` anywhere in a resource is replaced by the id of that
+resource when the scenario is loaded:
+
+```jsonnet
+{
+  pennylane: {
+    customers: {
+      central: { id: 42, name: 'Central library' },
+      branch: { name: 'Branch library' },          // id 1
+    },
+    invoices: {
+      first: {
+        customer_id: '@pennylane.customers.central', // 42
+        amount: '12.50',
+        lines: [{ label: 'Membership', quantity: 2 }],
+      },
+    },
+  },
+}
+```
+
+Every test gets its own `PennylaneStore` (`ctx.pennylane()`), filled from the scenario and
+invisible to the other tests. Resources are `serde_json::Value` objects that always hold their
+`id`; whole numbers are integers:
+
+| Method | Does |
+| --- | --- |
+| `get(collection, id)` | the resource |
+| `list(collection)` | the resources, by increasing id |
+| `list_where(collection, field, value)` | the resources whose `field` equals `value`, by increasing id |
+| `create(collection, body)` | creates a resource from the object `body` and returns its id, the next one of the collection (ids are never reused) |
+| `update(collection, id, patch)` | sets the fields of the object `patch` (the others, and the `id`, are kept) and returns the resource |
+| `delete(collection, id)` | deletes the resource |
+| `fail_next(error)` | the next call fails with `error`, e.g. `PennylaneError::Api { status: 429, message }` |
+| `calls()` | every call made so far, in order, failed ones included (`PennylaneCall`: method, collection, id, body) |
+| `peek(collection, id)` / `peek_all(collection)` | a resource / all the resources of a collection, **without** being recorded |
+
+Calls return a `Result<_, PennylaneError>`: `NotFound`, `NotAnObject` (a body or a patch that
+is not an object), or the `Api` error given to `fail_next`. Two resources of a collection cannot
+have the same id, and a reference to a resource that does not exist is an error.
+`@pennylane.<collection>.<entry>` gives the id of a resource.
+
+```rust
+// Application code: the trait its Pennylane HTTP client implements in production.
+trait Accounting {
+    fn create_invoice(&self, customer_id: i64, amount: &str) -> Result<i64, String>;
+}
+
+// Test code: the same trait on the in-memory API.
+impl Accounting for InMemoryAccounting {   // struct InMemoryAccounting(PennylaneStore)
+    fn create_invoice(&self, customer_id: i64, amount: &str) -> Result<i64, String> {
+        self.0
+            .create("invoices", json!({ "customer_id": customer_id, "amount": amount }))
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[scenario("shelf")]
+async fn invoices_the_central_library(ctx: ScenarioContext) {
+    let accounting = InMemoryAccounting(ctx.pennylane().clone());
+    invoice_month(ctx.db(), &accounting).await;
+    let central = ctx.id::<i64>("@pennylane.customers.central");
+    assert_eq!(
+        ctx.pennylane().calls(),
+        [PennylaneCall::Create {
+            collection: "invoices".to_owned(),
+            body: json!({ "customer_id": central, "amount": "30.00" }),
+        }]
+    );
+}
+```
+
 ### Helpers: `sptesting.libsonnet`
 
 `import 'sptesting.libsonnet'` (resolved by sptesting, there is no file to copy) gives helpers
@@ -430,6 +597,8 @@ local m = import 'sptesting.libsonnet';
 + m.s3('covers', 'logo', 'logo.png', body_base64='iVBORw0KGgo=')
 + m.redis('cache', 'greeting', 'greeting', value='hello', ttl=3600)
 + m.redis('cache', 'alice', 'member:alice', hash={ name: 'Alice' })
++ m.sftp('partner', 'orders', '/in/orders.csv', body='isbn;quantity')
++ m.pennylane('customers', 'central', { id: 42, name: 'Central library' })
 ```
 
 | Helper | Builds |
@@ -437,6 +606,155 @@ local m = import 'sptesting.libsonnet';
 | `m.pg(table, row, fields={})` | `{ pg+: { [table]+: { [row]+: fields } } }` |
 | `m.s3(bucket, object, key, body=null, body_base64=null, content_type=null)` | an object of the `s3` namespace |
 | `m.redis(database, entry, key, value=null, hash=null, list=null, set=null, ttl=null)` | an entry of the `redis` namespace |
+| `m.sftp(server, file, path, body=null, body_base64=null)` | a file of the `sftp` namespace |
+| `m.pennylane(collection, entry, fields={})` | `{ pennylane+: { [collection]+: { [entry]+: fields } } }` |
+
+## Service mocks
+
+Push notifications, emails and Slack messages are only sent by the code under test: their mocks
+have no scenario namespace. Every test gets its own **empty** outbox of each kind, which
+**records every call** and can **simulate failures**; there is no server, port or network. Like
+the stores above, an outbox is `Clone` (clones share the same content, so the application holds
+one behind its own client trait while the test asserts on another), thread-safe, and isolated
+from the other tests, including the tests running at the same time. sptesting depends on no SDK
+of these services: the code that really sends (HTTP, SMTP) stays in the application, behind its
+trait.
+
+Each outbox keeps what it accepted and what it refused apart, in order. A failure set with
+`fail_next` applies to the next call only (successive calls queue failures); a failure set for a
+token, an address or a channel applies to every later call that targets it. `clear()` forgets
+what was recorded so far and keeps the failures still to come.
+
+### Push notifications
+
+`ctx.push()` is a `PushOutbox` for Firebase Cloud Messaging:
+
+| Method | Does |
+| --- | --- |
+| `send(PushMessage { token, title, body, data })` | records the notification and returns its message id (`message-<n>`), or a `PushFailure` |
+| `fail_token(token, failure)` | every later notification to `token` fails, e.g. with `PushFailure::Unregistered` (an expired token) |
+| `fail_next(failure)` | the next notification fails, e.g. with `PushFailure::Unavailable` |
+| `sent()` / `sent_to(token)` | the notifications accepted (`PushMessage`) |
+| `rejected()` | the notifications refused, with their `PushFailure` |
+| `clear()` | forgets the notifications recorded |
+
+`PushFailure` follows the error codes of the FCM HTTP v1 API: `Unregistered`,
+`InvalidArgument`, `SenderIdMismatch`, `QuotaExceeded`, `Unavailable`, `Internal`,
+`ThirdPartyAuthError`. `data` is a `BTreeMap<String, String>`; `title` and `body` are optional
+(data messages).
+
+```rust
+// Application code.
+trait Notifier {
+    /// `Ok(false)` when the device token is no longer valid.
+    fn notify(&self, token: &str, title: &str) -> Result<bool, String>;
+}
+
+// Test code.
+impl Notifier for InMemoryNotifier {   // struct InMemoryNotifier(PushOutbox)
+    fn notify(&self, token: &str, title: &str) -> Result<bool, String> {
+        let message = PushMessage { token: token.into(), title: Some(title.into()), ..Default::default() };
+        match self.0.send(message) {
+            Ok(_) => Ok(true),
+            Err(PushFailure::Unregistered) => Ok(false),
+            Err(other) => Err(other.to_string()),
+        }
+    }
+}
+
+#[scenario("shelf", mut)]
+async fn forgets_expired_devices(ctx: ScenarioContext) {
+    ctx.push().fail_token("expired-token", PushFailure::Unregistered);
+    remind_borrowers(ctx.db(), &InMemoryNotifier(ctx.push().clone())).await;
+    assert_eq!(ctx.push().sent_to("phone-token").len(), 1);
+    // …and the application removed `expired-token` from its database.
+}
+```
+
+### Email
+
+`ctx.mail()` is a `Mailbox` for SMTP:
+
+| Method | Does |
+| --- | --- |
+| `send(Mail { from, to, cc, bcc, reply_to, subject, text, html, attachments, headers })` | records the email, or returns a `MailFailure` |
+| `fail_recipient(address, failure)` | every later email with `address` among its recipients (`to`, `cc` or `bcc`) fails |
+| `fail_next(failure)` | the next email fails |
+| `sent()` / `sent_to(address)` | the emails accepted (`Mail`), `sent_to` matching `to`, `cc` and `bcc` |
+| `rejected()` | the emails refused, with their `MailFailure` |
+| `clear()` | forgets the emails recorded |
+
+A `MailFailure` carries an SMTP reply code and message: `MailFailure::new(550, "mailbox
+unavailable")` (permanent), `MailFailure::new(421, "service not available")` (transient).
+Attachments are `Attachment { filename, content_type, bytes }`; `headers` is a
+`BTreeMap<String, String>`.
+
+```rust
+// Application code.
+trait Mailer {
+    fn deliver(&self, mail: OutgoingMail) -> Result<(), String>;
+}
+
+// Test code.
+impl Mailer for InMemoryMailer {   // struct InMemoryMailer(Mailbox)
+    fn deliver(&self, mail: OutgoingMail) -> Result<(), String> {
+        let mail = Mail { from: mail.from, to: mail.to, subject: mail.subject, text: Some(mail.body), ..Default::default() };
+        self.0.send(mail).map_err(|failure| failure.to_string())
+    }
+}
+
+#[scenario("shelf")]
+async fn sends_the_overdue_notice(ctx: ScenarioContext) {
+    send_overdue_notices(ctx.db(), &InMemoryMailer(ctx.mail().clone())).await;
+    let mails = ctx.mail().sent_to("alice@example.test");
+    assert_eq!(mails[0].subject, "Your loan is overdue");
+}
+```
+
+### Slack
+
+`ctx.slack()` is a `SlackOutbox` for `chat.postMessage`:
+
+| Method | Does |
+| --- | --- |
+| `post(SlackMessage { channel, text, blocks, thread_ts })` | records the message and returns its timestamp, or a `SlackFailure` |
+| `fail_channel(channel, failure)` | every later message to `channel` fails, e.g. with `SlackFailure::new("channel_not_found")` |
+| `fail_next(failure)` | the next message fails, e.g. with `SlackFailure::new("ratelimited")` |
+| `posted()` / `posted_in(channel)` | the messages accepted, with their timestamp (`SlackPost { ts, message }`) |
+| `rejected()` | the messages refused, with their `SlackFailure` |
+| `clear()` | forgets the messages recorded (timestamps keep increasing) |
+
+Timestamps are deterministic and increase with each accepted message (`1000000000.000001`,
+`1000000000.000002`…), so a reply's `thread_ts` can be compared with the `ts` of its parent.
+`blocks` is the Block Kit JSON (`serde_json::Value`); a `SlackFailure` carries the error code of
+the Slack API.
+
+```rust
+// Application code.
+trait Chat {
+    fn say(&self, channel: &str, text: &str, thread: Option<&str>) -> Result<String, String>;
+}
+
+// Test code.
+impl Chat for InMemoryChat {   // struct InMemoryChat(SlackOutbox)
+    fn say(&self, channel: &str, text: &str, thread: Option<&str>) -> Result<String, String> {
+        let message = SlackMessage {
+            channel: channel.into(),
+            text: text.into(),
+            thread_ts: thread.map(str::to_owned),
+            ..Default::default()
+        };
+        self.0.post(message).map_err(|failure| failure.error)
+    }
+}
+
+#[scenario("shelf")]
+async fn announces_late_loans_in_a_thread(ctx: ScenarioContext) {
+    announce_late_loans(ctx.db(), &InMemoryChat(ctx.slack().clone())).await;
+    let posts = ctx.slack().posted_in("#loans");
+    assert_eq!(posts[1].message.thread_ts.as_deref(), Some(posts[0].ts.as_str()));
+}
+```
 
 ## Embedded Postgres
 

@@ -1,5 +1,6 @@
-//! The `s3` and `redis` namespaces of a scenario: objects of in-memory buckets and entries of
-//! Redis databases (pure, no server).
+//! The `s3`, `redis`, `sftp` and `pennylane` namespaces of a scenario: objects of in-memory
+//! buckets, entries of Redis databases, files of in-memory SFTP servers and resources of the
+//! in-memory Pennylane API (pure, no server).
 //!
 //! ```jsonnet
 //! {
@@ -17,6 +18,19 @@
 //!       tags: { key: 'tags', set: ['x', 'y'] },
 //!     },
 //!   },
+//!   sftp: {
+//!     partner: {                                  // server
+//!       orders: { path: '/in/orders.csv', body: 'id;qty' },
+//!     },
+//!   },
+//!   pennylane: {
+//!     customers: {                                // collection
+//!       central: { id: 42, name: 'Central' },
+//!     },
+//!     invoices: {
+//!       first: { customer_id: '@pennylane.customers.central', amount: '10.00' },
+//!     },
+//!   },
 //! }
 //! ```
 
@@ -25,14 +39,28 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use serde_json::{Map, Value};
 
-use crate::dataset::{is_identifier, json_kind};
+use crate::dataset::{Reference, is_identifier, json_kind, parse_reference};
 use crate::error::{StoreError, Suggestion};
-use crate::jsonnet::{REDIS, S3};
+use crate::jsonnet::{PENNYLANE, REDIS, S3, SFTP};
+use crate::sftp::normalize_path;
 
 const S3_FIELDS: [&str; 4] = ["key", "body", "body_base64", "content_type"];
 const S3_EXPECTED: &str = "`key`, `body`, `body_base64` or `content_type`";
 const REDIS_FIELDS: [&str; 6] = ["key", "value", "hash", "list", "set", "ttl"];
 const REDIS_EXPECTED: &str = "`key`, `value`, `hash`, `list`, `set` or `ttl`";
+const SFTP_FIELDS: [&str; 3] = ["path", "body", "body_base64"];
+const SFTP_EXPECTED: &str = "`path`, `body` or `body_base64`";
+/// Field holding the id of a Pennylane resource.
+const PENNYLANE_ID: &str = "id";
+
+/// The store namespaces of an evaluated scenario, as written (absent namespaces are `None`).
+#[derive(Debug, Clone, Default)]
+pub struct StoreNamespaces {
+    pub s3: Option<Value>,
+    pub redis: Option<Value>,
+    pub sftp: Option<Value>,
+    pub pennylane: Option<Value>,
+}
 
 /// Object of a bucket, as written in a scenario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,20 +88,40 @@ pub struct RedisEntry {
     pub ttl: Option<u64>,
 }
 
-/// The `s3` and `redis` namespaces of a scenario.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// File of an SFTP server, as written in a scenario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpFileSpec {
+    /// Normalized absolute path.
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+/// Resource of a Pennylane collection, as written in a scenario: its id (given or assigned)
+/// and its other fields, references resolved to ids.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PennylaneEntry {
+    pub id: i64,
+    pub fields: Map<String, Value>,
+}
+
+/// The `s3`, `redis`, `sftp` and `pennylane` namespaces of a scenario.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stores {
     /// Bucket → object name → object.
     pub s3: BTreeMap<String, BTreeMap<String, S3ObjectSpec>>,
     /// Database → entry name → entry.
     pub redis: BTreeMap<String, BTreeMap<String, RedisEntry>>,
+    /// Server → file name → file.
+    pub sftp: BTreeMap<String, BTreeMap<String, SftpFileSpec>>,
+    /// Collection → entry name → resource.
+    pub pennylane: BTreeMap<String, BTreeMap<String, PennylaneEntry>>,
 }
 
 impl Stores {
-    /// Reads the `s3` and `redis` namespaces (absent namespaces are empty).
-    pub fn parse(s3: Option<&Value>, redis: Option<&Value>) -> Result<Self, StoreError> {
+    /// Reads the store namespaces (absent namespaces are empty).
+    pub fn parse(namespaces: &StoreNamespaces) -> Result<Self, StoreError> {
         let mut stores = Self::default();
-        if let Some(s3) = s3 {
+        if let Some(s3) = &namespaces.s3 {
             let buckets = namespace(s3, S3, "buckets")?;
             for (bucket, objects) in buckets {
                 let objects = container(objects, "bucket", bucket)?;
@@ -88,7 +136,7 @@ impl Stores {
             }
             check_unambiguous(&stores.s3)?;
         }
-        if let Some(redis) = redis {
+        if let Some(redis) = &namespaces.redis {
             let databases = namespace(redis, REDIS, "databases")?;
             for (database, entries) in databases {
                 if !is_identifier(database) {
@@ -106,6 +154,24 @@ impl Stores {
                 check_unique_keys(REDIS, database, parsed.iter().map(|(n, e)| (n, &e.key)))?;
                 stores.redis.insert(database.clone(), parsed);
             }
+        }
+        if let Some(sftp) = &namespaces.sftp {
+            let servers = namespace(sftp, SFTP, "servers")?;
+            for (server, files) in servers {
+                check_container_name(server, "SFTP server")?;
+                let files = container(files, "SFTP server", server)?;
+                let mut parsed = BTreeMap::new();
+                for (name, file) in files {
+                    check_name(name, "file", "SFTP server", server)?;
+                    let reference = format!("@{SFTP}.{server}.{name}");
+                    parsed.insert(name.clone(), sftp_file(&reference, file)?);
+                }
+                check_paths(server, &parsed)?;
+                stores.sftp.insert(server.clone(), parsed);
+            }
+        }
+        if let Some(pennylane) = &namespaces.pennylane {
+            stores.pennylane = pennylane_collections(pennylane)?;
         }
         Ok(stores)
     }
@@ -126,6 +192,22 @@ impl Stores {
             .get(database)
             .and_then(|entries| entries.get(entry))
             .map(|entry| entry.key.as_str())
+    }
+
+    /// Path of the file `@sftp.<server>.<file>`.
+    pub fn sftp_path(&self, server: &str, file: &str) -> Option<&str> {
+        self.sftp
+            .get(server)
+            .and_then(|files| files.get(file))
+            .map(|file| file.path.as_str())
+    }
+
+    /// Id of the resource `@pennylane.<collection>.<entry>`.
+    pub fn pennylane_id(&self, collection: &str, entry: &str) -> Option<i64> {
+        self.pennylane
+            .get(collection)
+            .and_then(|entries| entries.get(entry))
+            .map(|entry| entry.id)
     }
 }
 
@@ -155,6 +237,17 @@ fn container<'a>(
             name: name.to_owned(),
             found: json_kind(value),
         })
+}
+
+fn check_container_name(name: &str, container: &'static str) -> Result<(), StoreError> {
+    if is_identifier(name) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidContainerName {
+            container,
+            name: name.to_owned(),
+        })
+    }
 }
 
 fn check_name(
@@ -229,29 +322,30 @@ fn key(
     }
 }
 
-fn s3_object(reference: &str, value: &Value) -> Result<S3ObjectSpec, StoreError> {
-    let fields = fields(reference, value, &S3_FIELDS, S3_EXPECTED)?;
-    let key = key(reference, fields, "object")?;
-    let body = match (
+/// Content of an S3 object or of an SFTP file: exactly one of `body` (text) and `body_base64`.
+fn body(reference: &str, fields: &Map<String, Value>) -> Result<Vec<u8>, StoreError> {
+    match (
         string_field(reference, fields, "body")?,
         string_field(reference, fields, "body_base64")?,
     ) {
-        (Some(text), None) => text.as_bytes().to_vec(),
+        (Some(text), None) => Ok(text.as_bytes().to_vec()),
         (None, Some(encoded)) => base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|error| StoreError::InvalidBase64 {
                 reference: reference.to_owned(),
                 reason: error.to_string(),
-            })?,
-        _ => {
-            return Err(StoreError::BodyChoice {
-                reference: reference.to_owned(),
-            });
-        }
-    };
+            }),
+        _ => Err(StoreError::BodyChoice {
+            reference: reference.to_owned(),
+        }),
+    }
+}
+
+fn s3_object(reference: &str, value: &Value) -> Result<S3ObjectSpec, StoreError> {
+    let fields = fields(reference, value, &S3_FIELDS, S3_EXPECTED)?;
     Ok(S3ObjectSpec {
-        key,
-        body,
+        key: key(reference, fields, "object")?,
+        body: body(reference, fields)?,
         content_type: string_field(reference, fields, "content_type")?.map(str::to_owned),
     })
 }
@@ -327,6 +421,195 @@ fn redis_entry(reference: &str, value: &Value) -> Result<RedisEntry, StoreError>
         ),
     };
     Ok(RedisEntry { key, value, ttl })
+}
+
+fn sftp_file(reference: &str, value: &Value) -> Result<SftpFileSpec, StoreError> {
+    let fields = fields(reference, value, &SFTP_FIELDS, SFTP_EXPECTED)?;
+    let path = string_field(reference, fields, "path")?.ok_or_else(|| StoreError::MissingPath {
+        reference: reference.to_owned(),
+    })?;
+    let path = normalize_path(path).ok_or_else(|| StoreError::InvalidPath {
+        reference: reference.to_owned(),
+        path: path.to_owned(),
+    })?;
+    if path == "/" {
+        return Err(StoreError::InvalidPath {
+            reference: reference.to_owned(),
+            path,
+        });
+    }
+    Ok(SftpFileSpec {
+        path,
+        body: body(reference, fields)?,
+    })
+}
+
+/// Two files of a server cannot have the same path, nor be one inside the other.
+fn check_paths(server: &str, files: &BTreeMap<String, SftpFileSpec>) -> Result<(), StoreError> {
+    let reference = |name: &str| format!("@{SFTP}.{server}.{name}");
+    let mut names: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, file) in files {
+        if let Some(first) = names.insert(&file.path, name) {
+            return Err(StoreError::DuplicatePath {
+                first: reference(first),
+                second: reference(name),
+                path: file.path.clone(),
+            });
+        }
+    }
+    for (name, file) in files {
+        let outer = file
+            .path
+            .match_indices('/')
+            .find_map(|(index, _)| names.get(&file.path[..index]).map(|outer| (index, outer)));
+        if let Some((index, outer)) = outer {
+            return Err(StoreError::PathConflict {
+                file: reference(outer),
+                file_path: file.path[..index].to_owned(),
+                inner: reference(name),
+                inner_path: file.path.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Collections of the `pennylane` namespace: ids given or assigned, references resolved.
+///
+/// The entries without an `id` get, in the order of their names, the smallest positive ids
+/// that no entry of their collection has.
+fn pennylane_collections(
+    value: &Value,
+) -> Result<BTreeMap<String, BTreeMap<String, PennylaneEntry>>, StoreError> {
+    let collections = namespace(value, PENNYLANE, "collections")?;
+    let mut parsed = BTreeMap::new();
+    for (collection, entries) in collections {
+        check_container_name(collection, "Pennylane collection")?;
+        let entries = container(entries, "Pennylane collection", collection)?;
+        let mut given: BTreeMap<i64, &str> = BTreeMap::new();
+        let mut pending = Vec::new();
+        let mut resolved = BTreeMap::new();
+        for (name, entry) in entries {
+            check_name(name, "entry", "Pennylane collection", collection)?;
+            let reference = format!("@{PENNYLANE}.{collection}.{name}");
+            let Value::Object(fields) = entry else {
+                return Err(StoreError::EntryNotObject {
+                    reference,
+                    found: json_kind(entry),
+                });
+            };
+            let mut fields = fields.clone();
+            let Some(id) = fields.remove(PENNYLANE_ID) else {
+                pending.push((name, fields));
+                continue;
+            };
+            let id = whole_number(&id)
+                .filter(|id| *id > 0)
+                .and_then(|id| i64::try_from(id).ok())
+                .ok_or_else(|| StoreError::InvalidId {
+                    reference: reference.clone(),
+                })?;
+            if let Some(first) = given.insert(id, name) {
+                return Err(StoreError::DuplicateId {
+                    first: format!("@{PENNYLANE}.{collection}.{first}"),
+                    second: reference,
+                    id,
+                });
+            }
+            resolved.insert(name.clone(), PennylaneEntry { id, fields });
+        }
+        let mut next = 1;
+        for (name, fields) in pending {
+            while given.contains_key(&next) {
+                next += 1;
+            }
+            given.insert(next, name);
+            resolved.insert(name.clone(), PennylaneEntry { id: next, fields });
+        }
+        parsed.insert(collection.clone(), resolved);
+    }
+    let ids: PennylaneIds = parsed
+        .iter()
+        .map(|(collection, entries)| {
+            let entries = entries
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.id))
+                .collect();
+            (collection.clone(), entries)
+        })
+        .collect();
+    for (collection, entries) in &mut parsed {
+        for (name, entry) in entries.iter_mut() {
+            let from = format!("@{PENNYLANE}.{collection}.{name}");
+            for value in entry.fields.values_mut() {
+                resolve_pennylane_value(&from, value, &ids)?;
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Ids of the Pennylane resources of a scenario: collection → entry name → id.
+type PennylaneIds = BTreeMap<String, BTreeMap<String, i64>>;
+
+/// Replaces the references `@pennylane.<collection>.<entry>` of `value` by their ids, and the
+/// whole numbers that Jsonnet manifests as floats by integers.
+fn resolve_pennylane_value(
+    from: &str,
+    value: &mut Value,
+    ids: &PennylaneIds,
+) -> Result<(), StoreError> {
+    match value {
+        Value::String(text) if text.starts_with(&format!("@{PENNYLANE}.")) => {
+            let (id, suggestion) = match parse_reference(text) {
+                Ok(Reference::Pennylane { collection, entry }) => match ids.get(collection) {
+                    Some(entries) => (
+                        entries.get(entry).copied(),
+                        Suggestion::closest(entry, entries.keys().map(String::as_str))
+                            .0
+                            .map(|name| format!("@{PENNYLANE}.{collection}.{name}")),
+                    ),
+                    None => (
+                        None,
+                        Suggestion::closest(collection, ids.keys().map(String::as_str))
+                            .0
+                            .map(|name| format!("@{PENNYLANE}.{name}.{entry}")),
+                    ),
+                },
+                _ => (None, None),
+            };
+            let Some(id) = id else {
+                return Err(StoreError::UnresolvedReference {
+                    from: from.to_owned(),
+                    reference: text.clone(),
+                    suggestion: Suggestion(suggestion),
+                });
+            };
+            *value = Value::from(id);
+        }
+        Value::Number(number) => {
+            if let Some(float) = number
+                .as_f64()
+                .filter(|_| !number.is_i64() && !number.is_u64())
+                && float.fract() == 0.0
+                && float.abs() < MAX_EXACT_FLOAT
+            {
+                *value = Value::from(float as i64);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                resolve_pennylane_value(from, item, ids)?;
+            }
+        }
+        Value::Object(fields) => {
+            for item in fields.values_mut() {
+                resolve_pennylane_value(from, item, ids)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
+    }
+    Ok(())
 }
 
 /// Text stored for a string or a number (a whole number is written without decimals).
@@ -405,8 +688,20 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn s3_redis(s3: Value, redis: Value) -> StoreNamespaces {
+        StoreNamespaces {
+            s3: Some(s3),
+            redis: Some(redis),
+            ..StoreNamespaces::default()
+        }
+    }
+
     fn parse_error(s3: Value, redis: Value) -> StoreError {
-        match Stores::parse(Some(&s3), Some(&redis)) {
+        namespace_error(s3_redis(s3, redis))
+    }
+
+    fn namespace_error(namespaces: StoreNamespaces) -> StoreError {
+        match Stores::parse(&namespaces) {
             Err(error) => error,
             Ok(stores) => panic!("expected an error, got {stores:?}"),
         }
@@ -414,22 +709,22 @@ mod tests {
 
     #[test]
     fn objects_and_entries_are_read_with_their_types() -> TestResult {
-        let stores = Stores::parse(
-            Some(&json!({
+        let stores = Stores::parse(&s3_redis(
+            json!({
                 "covers": {
                     "earthsea": { "key": "covers/earthsea.txt", "body": "A wizard", "content_type": "text/plain" },
                     "logo": { "key": "logo.png", "body_base64": "AAEC/w==" },
                 },
-            })),
-            Some(&json!({
+            }),
+            json!({
                 "cache": {
                     "greeting": { "key": "greeting", "value": "hello", "ttl": 60.0 },
                     "alice": { "key": "member:alice", "hash": { "name": "Alice", "visits": 3.0, "ratio": 0.5 } },
                     "queue": { "key": "jobs", "list": ["b", "a"] },
                     "tags": { "key": "tags", "set": ["x", 1] },
                 },
-            })),
-        )?;
+            }),
+        ))?;
         let covers = stores.s3.get("covers").ok_or("bucket")?;
         assert_eq!(
             covers.get("earthsea"),
@@ -473,10 +768,10 @@ mod tests {
 
     #[test]
     fn references_resolve_to_keys_even_with_dotted_bucket_names() -> TestResult {
-        let stores = Stores::parse(
-            Some(&json!({ "assets.example": { "cover": { "key": "a/cover.txt", "body": "" } } })),
-            Some(&json!({ "cache": { "greeting": { "key": "greeting:1", "value": "hi" } } })),
-        )?;
+        let stores = Stores::parse(&s3_redis(
+            json!({ "assets.example": { "cover": { "key": "a/cover.txt", "body": "" } } }),
+            json!({ "cache": { "greeting": { "key": "greeting:1", "value": "hi" } } }),
+        ))?;
         assert_eq!(stores.s3_key("assets.example.cover"), Some("a/cover.txt"));
         assert_eq!(stores.s3_key("assets.cover"), None);
         assert_eq!(stores.redis_key("cache", "greeting"), Some("greeting:1"));
@@ -558,6 +853,186 @@ mod tests {
         ];
         for (redis, expected) in cases {
             let message = parse_error(json!({}), redis).to_string();
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    fn sftp(sftp: Value) -> StoreNamespaces {
+        StoreNamespaces {
+            sftp: Some(sftp),
+            ..StoreNamespaces::default()
+        }
+    }
+
+    fn pennylane(pennylane: Value) -> StoreNamespaces {
+        StoreNamespaces {
+            pennylane: Some(pennylane),
+            ..StoreNamespaces::default()
+        }
+    }
+
+    #[test]
+    fn sftp_files_are_read_with_normalized_paths() -> TestResult {
+        let stores = Stores::parse(&sftp(json!({
+            "partner": {
+                "orders": { "path": "/in/orders.csv/", "body": "id;qty" },
+                "logo": { "path": "/in/logo.bin", "body_base64": "AAEC/w==" },
+            },
+            "empty": {},
+        })))?;
+        let partner = stores.sftp.get("partner").ok_or("server")?;
+        assert_eq!(
+            partner.get("orders"),
+            Some(&SftpFileSpec {
+                path: "/in/orders.csv".to_owned(),
+                body: b"id;qty".to_vec(),
+            })
+        );
+        assert_eq!(
+            partner.get("logo").map(|file| file.body.clone()),
+            Some(vec![0, 1, 2, 255])
+        );
+        assert!(stores.sftp.get("empty").is_some_and(BTreeMap::is_empty));
+        assert_eq!(
+            stores.sftp_path("partner", "orders"),
+            Some("/in/orders.csv")
+        );
+        assert_eq!(stores.sftp_path("partner", "other"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_sftp_files_are_rejected_with_their_reference() {
+        let cases = [
+            (
+                json!({ "partner": { "a": { "body": "x" } } }),
+                "`@sftp.partner.a` has no `path`: set the path of the file, e.g. path: '/in/a.csv'",
+            ),
+            (
+                json!({ "partner": { "a": { "path": "in/a.csv", "body": "x" } } }),
+                "`path` of `@sftp.partner.a` must be an absolute path without empty, `.` or `..` segments (and not `/`), not `in/a.csv`",
+            ),
+            (
+                json!({ "partner": { "a": { "path": "/", "body": "x" } } }),
+                "not `/`",
+            ),
+            (
+                json!({ "partner": { "a": { "path": "/a", "bodi": "x" } } }),
+                "unknown field `bodi` in `@sftp.partner.a` (did you mean `body`?) (expected `path`, `body` or `body_base64`)",
+            ),
+            (
+                json!({ "partner": { "a": { "path": "/a" } } }),
+                "`@sftp.partner.a` must have exactly one of `body` and `body_base64`",
+            ),
+            (
+                json!({ "partner": { "a": { "path": "/a", "body": "" }, "b": { "path": "/a/", "body": "" } } }),
+                "`@sftp.partner.a` and `@sftp.partner.b` have the same path `/a`",
+            ),
+            (
+                json!({ "partner": { "a": { "path": "/in", "body": "" }, "b": { "path": "/in/b.csv", "body": "" } } }),
+                "`@sftp.partner.a` is the file `/in`: `@sftp.partner.b` (`/in/b.csv`) cannot be inside it",
+            ),
+            (
+                json!({ "partner.example": {} }),
+                "invalid SFTP server name `partner.example`",
+            ),
+            (
+                json!({ "partner": [] }),
+                "SFTP server `partner` must be an object",
+            ),
+        ];
+        for (namespace, expected) in cases {
+            let message = namespace_error(sftp(namespace)).to_string();
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn pennylane_ids_are_given_or_assigned_and_references_resolved() -> TestResult {
+        let stores = Stores::parse(&pennylane(json!({
+            "customers": {
+                "central": { "id": 2.0, "name": "Central" },
+                "beta": { "name": "Beta", "tags": [1.0, 2.5] },
+                "gamma": { "name": "Gamma" },
+            },
+            "invoices": {
+                "first": {
+                    "customer_id": "@pennylane.customers.central",
+                    "lines": [{ "product_id": "@pennylane.products.book", "quantity": 3.0 }],
+                    "label": "@pennylane is a mention",
+                },
+            },
+            "products": { "book": { "id": 7 } },
+        })))?;
+        assert_eq!(stores.pennylane_id("customers", "central"), Some(2));
+        assert_eq!(stores.pennylane_id("customers", "beta"), Some(1));
+        assert_eq!(stores.pennylane_id("customers", "gamma"), Some(3));
+        assert_eq!(stores.pennylane_id("invoices", "first"), Some(1));
+        assert_eq!(stores.pennylane_id("products", "other"), None);
+        let invoice = stores
+            .pennylane
+            .get("invoices")
+            .and_then(|entries| entries.get("first"))
+            .ok_or("invoice")?;
+        assert_eq!(
+            Value::Object(invoice.fields.clone()),
+            json!({
+                "customer_id": 2,
+                "lines": [{ "product_id": 7, "quantity": 3 }],
+                "label": "@pennylane is a mention",
+            })
+        );
+        let beta = stores
+            .pennylane
+            .get("customers")
+            .and_then(|entries| entries.get("beta"))
+            .ok_or("beta")?;
+        assert_eq!(beta.fields.get("tags"), Some(&json!([1, 2.5])));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_pennylane_entries_are_rejected_with_their_reference() {
+        let cases = [
+            (
+                json!({ "customers": { "central": { "id": 0 } } }),
+                "`id` of `@pennylane.customers.central` must be a positive whole number",
+            ),
+            (
+                json!({ "customers": { "central": { "id": "7" } } }),
+                "`id` of `@pennylane.customers.central` must be a positive whole number",
+            ),
+            (
+                json!({ "customers": { "a": { "id": 3 }, "b": { "id": 3.0 } } }),
+                "`@pennylane.customers.a` and `@pennylane.customers.b` have the same id 3",
+            ),
+            (
+                json!({ "customers": { "central": {} }, "invoices": { "i": { "customer_id": "@pennylane.customers.centr" } } }),
+                "`@pennylane.invoices.i` references `@pennylane.customers.centr`, which is not an entry of the `pennylane` namespace (did you mean `@pennylane.customers.central`?)",
+            ),
+            (
+                json!({ "invoices": { "i": { "customer_id": "@pennylane.customers" } } }),
+                "`@pennylane.invoices.i` references `@pennylane.customers`, which is not an entry",
+            ),
+            (
+                json!({ "customers": { "central": {} }, "invoices": { "i": { "customer_id": "@pennylane.customer.central" } } }),
+                "(did you mean `@pennylane.customers.central`?)",
+            ),
+            (
+                json!({ "customers": { "central": [] } }),
+                "`@pennylane.customers.central` must be an object, not a list",
+            ),
+            (
+                json!({ "customer-list": {} }),
+                "invalid Pennylane collection name `customer-list`",
+            ),
+            (
+                json!([]),
+                "the `pennylane` namespace must be an object of collections",
+            ),
+        ];
+        for (namespace, expected) in cases {
+            let message = namespace_error(pennylane(namespace)).to_string();
             assert!(message.contains(expected), "{message}");
         }
     }
