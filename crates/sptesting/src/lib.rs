@@ -1,7 +1,8 @@
 //! Rust tests against a real Postgres database, on data "scenarios" described in Jsonnet.
 //!
 //! - `sptesting.toml` (looked up in the crate directory, then in its parents, typically at the
-//!   root of the workspace): `schema = "schema.sql"`, `scenarios = "scenarios"`,
+//!   root of the workspace; the `SPTESTING_ROOT` environment variable, read when the test runs,
+//!   replaces the directory the search starts from): `schema = "schema.sql"`, `scenarios = "scenarios"`,
 //!   `relations = "relations.jsonnet"` (optional), `retention = "24h"`, `min_age = "1h"`,
 //!   `max_cache_size = "4GB"` and `servers_dir = "~/.cache/sptesting"` (all optional).
 //! - Postgres server: the one of `DATABASE_URL`, with a superuser connection (creation of

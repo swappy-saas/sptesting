@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.3
+
+### Added
+
+- **`SPTESTING_ROOT`** environment variable, read when the test runs: when set and not empty, it
+  replaces the directory from which `sptesting.toml` is searched for (absolute, or relative to
+  the current directory; the search goes up through the parents as before). Without it nothing
+  changes: the search starts from the crate directory fixed at compile time. This allows a test
+  binary compiled in one checkout and reused from another by a build system with a shared cache
+  (Buck2) to find its configuration. The paths of `sptesting.toml` stay relative to the file
+  found.
+- `ScenarioError::ConfigRootNotFound`: no `sptesting.toml` from the directory named by
+  `SPTESTING_ROOT`; its message names the variable.
+
 ## 0.6.2
 
 ### Added
