@@ -27,7 +27,7 @@ use postgresql_embedded::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{ConnectOptions, Connection};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{Config, home_dir, resolve_path};
 use crate::error::{Result, ScenarioError};
@@ -216,16 +216,41 @@ async fn start_postgres(servers: PathBuf) -> Result<String> {
             return Ok(url);
         }
     }
-    let settings = Settings {
+    match bring_up(postgres_settings(&directory, &password)?).await {
+        Ok(url) => {
+            drop(lock);
+            Ok(url)
+        }
+        Err(error) => {
+            // Files left by an earlier run (a restored build cache, an interrupted install) may
+            // be incomplete: no server is reachable here, so start again from scratch.
+            warn!(%error, "sptesting: embedded Postgres failed to start, reinstalling it");
+            for stale in [directory.join("install"), directory.join("data")] {
+                match fs::remove_dir_all(&stale) {
+                    Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                        return Err(io_error(&stale)(source));
+                    }
+                    _ => {}
+                }
+            }
+            let url = bring_up(postgres_settings(&directory, &password)?).await?;
+            drop(lock);
+            Ok(url)
+        }
+    }
+}
+
+fn postgres_settings(directory: &Path, password: &str) -> Result<Settings> {
+    Ok(Settings {
         releases_url: postgresql_archive::configuration::theseus::URL.to_owned(),
         version: VersionReq::parse(POSTGRES_VERSION).map_err(embedded_error)?,
         installation_dir: directory.join("install"),
-        password_file,
-        data_dir,
+        password_file: directory.join("password"),
+        data_dir: directory.join("data"),
         host: "127.0.0.1".to_owned(),
         port: 0,
         username: BOOTSTRAP_SUPERUSER.to_owned(),
-        password,
+        password: password.to_owned(),
         temporary: false,
         timeout: Some(POSTGRES_COMMAND_TIMEOUT),
         configuration: POSTGRES_CONFIGURATION
@@ -234,7 +259,11 @@ async fn start_postgres(servers: PathBuf) -> Result<String> {
             .collect::<HashMap<_, _>>(),
         trust_installation_dir: false,
         socket_dir: None,
-    };
+    })
+}
+
+/// Installs (if needed) and starts the server described by `settings`; returns its URL.
+async fn bring_up(settings: Settings) -> Result<String> {
     let mut server = PostgreSQL::new(settings);
     server.setup().await.map_err(embedded_error)?;
     server.start().await.map_err(embedded_error)?;
@@ -245,7 +274,6 @@ async fn start_postgres(servers: PathBuf) -> Result<String> {
     );
     // Dropping the handle would stop the server, which other test processes may already use.
     std::mem::forget(server);
-    drop(lock);
     Ok(url)
 }
 
