@@ -402,6 +402,20 @@ fn references_parse_only_the_explicit_form() {
             entry: "session.alice"
         })
     );
+    assert_eq!(
+        parse_reference("@sftp.partner.orders.csv"),
+        Ok(Reference::Sftp {
+            server: "partner",
+            file: "orders.csv"
+        })
+    );
+    assert_eq!(
+        parse_reference("@pennylane.customers.central"),
+        Ok(Reference::Pennylane {
+            collection: "customers",
+            entry: "central"
+        })
+    );
     for malformed in [
         "members.alice",
         "@members",
@@ -412,6 +426,10 @@ fn references_parse_only_the_explicit_form() {
         "@s3..object",
         "@redis.cache",
         "@redis.1cache.entry",
+        "@sftp.partner",
+        "@sftp.1partner.orders",
+        "@pennylane.customers",
+        "@pennylane.customer-list.central",
     ] {
         assert_eq!(
             parse_reference(malformed),
@@ -436,9 +454,31 @@ fn the_former_reference_form_suggests_the_namespaced_one() {
 
 #[test]
 fn a_row_cannot_reference_an_s3_object_or_a_redis_entry() {
-    for (reference, namespace, what) in [
-        ("@s3.covers.earthsea", "s3", "an S3 object"),
-        ("@redis.cache.session", "redis", "a Redis entry"),
+    for (reference, namespace, what, hint) in [
+        (
+            "@s3.covers.earthsea",
+            "s3",
+            "an S3 object",
+            "write the key itself, e.g. `$.s3.<…>.key`",
+        ),
+        (
+            "@redis.cache.session",
+            "redis",
+            "a Redis entry",
+            "write the key itself, e.g. `$.redis.<…>.key`",
+        ),
+        (
+            "@sftp.partner.orders",
+            "sftp",
+            "an SFTP file",
+            "write the path itself, e.g. `$.sftp.<…>.path`",
+        ),
+        (
+            "@pennylane.customers.central",
+            "pennylane",
+            "a Pennylane resource",
+            "give the resource an `id` in the scenario and write that id",
+        ),
     ] {
         let mut scenario = base_scenario();
         scenario["members"]["alice"]["email"] = json!(reference);
@@ -448,6 +488,7 @@ fn a_row_cannot_reference_an_s3_object_or_a_redis_entry() {
                 reference: reference.to_owned(),
                 namespace,
                 what,
+                hint,
             })
         );
     }

@@ -28,11 +28,17 @@
 //! - Running the tests: `cargo test -p <crate>` (embedded server), or e.g.
 //!   `DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test -p <crate>`.
 //! - A scenario evaluates to an object whose only keys are the namespaces `pg` (tables and
-//!   rows), `s3` (buckets and objects) and `redis` (databases and entries); any other key is an
-//!   error. Only `pg` lives in the templates and their hash: `s3` fills the in-memory store of
-//!   each test (`ctx.s3()`), and `redis` fills logical databases of a Valkey server of the
-//!   process, one per database of the scenario and per test (`ctx.redis_url("<database>")`).
-//!   `import 'sptesting.libsonnet'` gives helpers that build these namespaces.
+//!   rows), `s3` (buckets and objects), `redis` (databases and entries), `sftp` (servers and
+//!   files) and `pennylane` (collections and resources); any other key is an error. Only `pg`
+//!   lives in the templates and their hash: `s3`, `sftp` and `pennylane` fill the in-memory
+//!   stores of each test (`ctx.s3()`, `ctx.sftp()`, `ctx.pennylane()`), and `redis` fills
+//!   logical databases of a Valkey server of the process, one per database of the scenario and
+//!   per test (`ctx.redis_url("<database>")`). `import 'sptesting.libsonnet'` gives helpers that
+//!   build these namespaces.
+//! - Every test also gets empty in-memory outboxes that record what the code under test sends:
+//!   push notifications (`ctx.push()`), emails (`ctx.mail()`) and Slack messages
+//!   (`ctx.slack()`). No server is involved: the application implements its own client traits
+//!   on these mocks, which can also simulate failures.
 //! - A scenario `scenarios/library/arrival.jsonnet` inherits from `scenarios/library.jsonnet`
 //!   (`(import '../library.jsonnet') + { pg+: { … } }`); every scenario becomes a Postgres
 //!   template built from the template of its parent.
@@ -65,14 +71,19 @@ mod eviction;
 mod graph;
 mod jsonnet;
 mod loader;
+mod mail;
 mod order;
+mod pennylane;
 mod project;
+mod push;
 mod relations;
 mod resp;
 mod s3;
 mod scheduler;
 mod schema;
 mod server;
+mod sftp;
+mod slack;
 mod stores;
 mod valkey;
 
@@ -82,10 +93,15 @@ pub use dataset::{Dataset, IdValue, Row, RowKey};
 pub use embedded::{SERVERS_DIR_VARIABLE, embedded_postgres_url};
 pub use error::{MappingError, ReferenceError, Result, ScenarioError, StoreError, Suggestion};
 pub use graph::{NodeStatus, Plan, PlanEntry, SCHEMA_LABEL, ScenarioGraph, ScenarioNode};
+pub use mail::{Attachment, Mail, MailFailure, Mailbox};
+pub use pennylane::{PennylaneCall, PennylaneError, PennylaneStore};
 pub use project::{DATABASE_URL_VARIABLE, Project, database_url};
+pub use push::{PushFailure, PushMessage, PushOutbox};
 pub use s3::{S3Object, S3Store};
 pub use schema::Schema;
 pub use server::READER_ROLE;
+pub use sftp::{SftpError, SftpOperation, SftpStore};
+pub use slack::{SlackFailure, SlackMessage, SlackOutbox, SlackPost};
 pub use sptesting_macros::{ScenarioRefs, scenario};
 pub use valkey::VALKEY_BIN_VARIABLE;
 

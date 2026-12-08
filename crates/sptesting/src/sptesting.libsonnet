@@ -1,7 +1,7 @@
 // Helpers of sptesting: `local m = import 'sptesting.libsonnet';`
 //
-// Each helper returns a scenario fragment holding one row, object or entry; fragments are
-// combined with `+`. A fragment is merged into a row, object or entry of the same name that
+// Each helper returns a scenario fragment holding one row, object, entry, file or resource;
+// fragments are combined with `+`. A fragment is merged into the item of the same name that
 // already exists (e.g. in the parent scenario).
 local present(fields) = {
   [name]: fields[name]
@@ -37,4 +37,18 @@ local present(fields) = {
       ttl: ttl,
     }) } },
   },
+
+  // File `file` of the SFTP server `server`, at the absolute `path`, with a text `body` or a
+  // binary `body_base64`: `m.sftp('partner', 'orders', '/in/orders.csv', body='id;qty')`.
+  sftp(server, file, path, body=null, body_base64=null):: {
+    sftp+: { [server]+: { [file]+: present({
+      path: path,
+      body: body,
+      body_base64: body_base64,
+    }) } },
+  },
+
+  // Resource `entry` of the Pennylane collection `collection`, with its JSON fields (an `id`
+  // among them fixes its id): `m.pennylane('customers', 'central', { name: 'Central' })`.
+  pennylane(collection, entry, fields={}):: { pennylane+: { [collection]+: { [entry]+: fields } } },
 }

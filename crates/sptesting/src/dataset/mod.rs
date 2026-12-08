@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{MappingError, ReferenceError};
-use crate::jsonnet::{PG, REDIS, S3};
+use crate::jsonnet::{PENNYLANE, PG, REDIS, S3, SFTP};
 use crate::relations::Relations;
 use crate::schema::Schema;
 
@@ -111,9 +111,14 @@ pub enum Reference<'a> {
     S3 { path: &'a str },
     /// `@redis.<database>.<entry>`: a Redis entry.
     Redis { database: &'a str, entry: &'a str },
+    /// `@sftp.<server>.<file>`: a file of an SFTP server.
+    Sftp { server: &'a str, file: &'a str },
+    /// `@pennylane.<collection>.<entry>`: a Pennylane resource.
+    Pennylane { collection: &'a str, entry: &'a str },
 }
 
-/// Parses `@pg.<table>.<key>`, `@s3.<bucket>.<object>` or `@redis.<database>.<entry>`.
+/// Parses `@pg.<table>.<key>`, `@s3.<bucket>.<object>`, `@redis.<database>.<entry>`,
+/// `@sftp.<server>.<file>` or `@pennylane.<collection>.<entry>`.
 ///
 /// The former form `@<table>.<key>` is reported as such, with the form to write instead.
 pub fn parse_reference(value: &str) -> Result<Reference<'_>, ReferenceError> {
@@ -146,6 +151,18 @@ pub fn parse_reference(value: &str) -> Result<Reference<'_>, ReferenceError> {
             }
             _ => Err(invalid()),
         },
+        SFTP => match rest.split_once('.') {
+            Some((server, file)) if is_identifier(server) && !file.is_empty() => {
+                Ok(Reference::Sftp { server, file })
+            }
+            _ => Err(invalid()),
+        },
+        PENNYLANE => match rest.split_once('.') {
+            Some((collection, entry)) if is_identifier(collection) && !entry.is_empty() => {
+                Ok(Reference::Pennylane { collection, entry })
+            }
+            _ => Err(invalid()),
+        },
         _ => Err(ReferenceError::NotNamespaced {
             reference: value.to_owned(),
             suggestion: format!("@{PG}.{body}"),
@@ -153,8 +170,8 @@ pub fn parse_reference(value: &str) -> Result<Reference<'_>, ReferenceError> {
     }
 }
 
-/// Table and key of `@pg.<table>.<key>`: the reference of an S3 object or of a Redis entry is
-/// an error, since a row can only reference rows.
+/// Table and key of `@pg.<table>.<key>`: the reference of an S3 object, a Redis entry, an SFTP
+/// file or a Pennylane resource is an error, since a row can only reference rows.
 pub fn parse_row_reference(value: &str) -> Result<(&str, &str), ReferenceError> {
     match parse_reference(value)? {
         Reference::Row { table, key } => Ok((table, key)),
@@ -162,11 +179,25 @@ pub fn parse_row_reference(value: &str) -> Result<(&str, &str), ReferenceError> 
             reference: value.to_owned(),
             namespace: S3,
             what: "an S3 object",
+            hint: "write the key itself, e.g. `$.s3.<…>.key`",
         }),
         Reference::Redis { .. } => Err(ReferenceError::NotARow {
             reference: value.to_owned(),
             namespace: REDIS,
             what: "a Redis entry",
+            hint: "write the key itself, e.g. `$.redis.<…>.key`",
+        }),
+        Reference::Sftp { .. } => Err(ReferenceError::NotARow {
+            reference: value.to_owned(),
+            namespace: SFTP,
+            what: "an SFTP file",
+            hint: "write the path itself, e.g. `$.sftp.<…>.path`",
+        }),
+        Reference::Pennylane { .. } => Err(ReferenceError::NotARow {
+            reference: value.to_owned(),
+            namespace: PENNYLANE,
+            what: "a Pennylane resource",
+            hint: "give the resource an `id` in the scenario and write that id",
         }),
     }
 }

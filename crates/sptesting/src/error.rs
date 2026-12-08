@@ -292,7 +292,7 @@ pub enum ScenarioError {
     #[error("scenario {path} must evaluate to an object, not {kind}")]
     ScenarioRootNotObject { path: PathBuf, kind: &'static str },
     #[error(
-        "scenario {path} has the top-level key `{key}`: the root of a scenario only holds the namespaces `pg`, `s3` and `redis`; put the tables under `pg: {{ … }}`"
+        "scenario {path} has the top-level key `{key}`: the root of a scenario only holds the namespaces `pg`, `s3`, `redis`, `sftp` and `pennylane`; put the tables under `pg: {{ … }}`"
     )]
     UnknownNamespace { path: PathBuf, key: String },
     #[error("the `pg` namespace of scenario {path} must be an object of tables, not {kind}")]
@@ -339,7 +339,7 @@ pub enum ScenarioError {
     #[error(transparent)]
     Reference(#[from] ReferenceError),
     #[error(
-        "unknown reference \"{reference}\": expected \"@pg.<table>.<key>\", \"@s3.<bucket>.<object>\" or \"@redis.<database>.<entry>\" naming a row, an object or an entry of the scenario"
+        "unknown reference \"{reference}\": expected \"@pg.<table>.<key>\", \"@s3.<bucket>.<object>\", \"@redis.<database>.<entry>\", \"@sftp.<server>.<file>\" or \"@pennylane.<collection>.<entry>\" naming a row, an object, an entry, a file or a resource of the scenario"
     )]
     UnknownReference { reference: String },
     #[error("`{reference}` has id {id} which does not convert to {target}")]
@@ -369,16 +369,19 @@ pub enum ReferenceError {
         suggestion: String,
     },
     #[error(
-        "\"{reference}\" names {what}, not a row: a `pg` value can only reference rows (\"@pg.<table>.<key>\"); write the key itself, e.g. `$.{namespace}.<…>.key`"
+        "\"{reference}\" names {what}, not a row: a `pg` value can only reference rows (\"@pg.<table>.<key>\"); {hint}"
     )]
     NotARow {
         reference: String,
         namespace: &'static str,
         what: &'static str,
+        /// What to write instead.
+        hint: &'static str,
     },
 }
 
-/// Errors in the `s3` and `redis` namespaces of a scenario (independent of the servers).
+/// Errors in the `s3`, `redis`, `sftp` and `pennylane` namespaces of a scenario (independent of
+/// the servers).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     #[error("the `{namespace}` namespace must be an object of {content}, not {found}")]
@@ -397,6 +400,13 @@ pub enum StoreError {
         "invalid Redis database name `{name}`: a name is made of letters, digits and `_` and does not start with a digit"
     )]
     InvalidDatabaseName { name: String },
+    #[error(
+        "invalid {container} name `{name}`: a name is made of letters, digits and `_` and does not start with a digit"
+    )]
+    InvalidContainerName {
+        container: &'static str,
+        name: String,
+    },
     #[error("invalid {what} name `{name}` in {container} `{parent}`: a name is a non-empty string")]
     InvalidName {
         what: &'static str,
@@ -420,6 +430,41 @@ pub enum StoreError {
     MissingKey {
         reference: String,
         what: &'static str,
+    },
+    #[error("`{reference}` has no `path`: set the path of the file, e.g. path: '/in/a.csv'")]
+    MissingPath { reference: String },
+    #[error(
+        "`path` of `{reference}` must be an absolute path without empty, `.` or `..` segments (and not `/`), not `{path}`"
+    )]
+    InvalidPath { reference: String, path: String },
+    #[error("`{first}` and `{second}` have the same path `{path}`")]
+    DuplicatePath {
+        first: String,
+        second: String,
+        path: String,
+    },
+    #[error("`{file}` is the file `{file_path}`: `{inner}` (`{inner_path}`) cannot be inside it")]
+    PathConflict {
+        file: String,
+        file_path: String,
+        inner: String,
+        inner_path: String,
+    },
+    #[error("`id` of `{reference}` must be a positive whole number")]
+    InvalidId { reference: String },
+    #[error("`{first}` and `{second}` have the same id {id}")]
+    DuplicateId {
+        first: String,
+        second: String,
+        id: i64,
+    },
+    #[error(
+        "`{from}` references `{reference}`, which is not an entry of the `pennylane` namespace{suggestion}"
+    )]
+    UnresolvedReference {
+        from: String,
+        reference: String,
+        suggestion: Suggestion,
     },
     #[error("`{field}` of `{reference}` must be {expected}, not {found}")]
     InvalidField {
