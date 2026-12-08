@@ -6,15 +6,10 @@ use sptesting::{Access, Project, embedded_postgres_url};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// The tests of this file share one server: they run one after the other, so that none of them
-/// meets the first-use setup of another.
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// The embedded server is started (or found running) without `DATABASE_URL`, keeps its files
 /// under the target directory, runs without durability, and serves scenarios.
 #[tokio::test]
 async fn the_embedded_server_serves_scenarios() -> TestResult {
-    let _turn = ONE_AT_A_TIME.lock().await;
     let url = embedded_postgres_url()?;
     assert_eq!(embedded_postgres_url()?, url, "one server per process");
 
@@ -56,7 +51,6 @@ async fn the_embedded_server_serves_scenarios() -> TestResult {
 /// embedded server (here the default one, spelled differently) uses that server.
 #[tokio::test]
 async fn a_project_with_a_servers_dir_reuses_the_server_of_that_directory() -> TestResult {
-    let _turn = ONE_AT_A_TIME.lock().await;
     if std::env::var(sptesting::DATABASE_URL_VARIABLE).is_ok() {
         return Ok(());
     }

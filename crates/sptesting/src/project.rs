@@ -27,7 +27,7 @@ use crate::scheduler::build_in_dependency_order;
 use crate::schema::{Schema, introspect};
 use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
-    is_duplicate, is_missing_database, short,
+    is_missing_database, short,
 };
 use crate::stores::Stores;
 use crate::valkey;
@@ -479,33 +479,7 @@ impl Project {
                     .create_database_if_missing(&mut admin, &name)
                     .await?;
                 admin.close().await?;
-                let mut meta = self.server.connect(&name).await?;
-                for statement in [
-                    r#"
-                    -- sptesting:meta_schema_cache
-                    CREATE TABLE IF NOT EXISTS schema_cache (
-                        hash text PRIMARY KEY,
-                        schema jsonb NOT NULL
-                    )
-                    "#,
-                    r#"
-                    -- sptesting:meta_last_used
-                    CREATE TABLE IF NOT EXISTS last_used (
-                        hash text NOT NULL,
-                        kind text NOT NULL,
-                        used_at timestamptz NOT NULL,
-                        PRIMARY KEY (hash, kind)
-                    )
-                    "#,
-                ] {
-                    match sqlx::raw_sql(statement).execute(&mut meta).await {
-                        Ok(_) => {}
-                        // Table created at the same time by another process.
-                        Err(error) if is_duplicate(&error) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                meta.close().await?;
+                self.server.create_meta_schema(&name).await?;
                 Ok::<(), ScenarioError>(())
             })
             .await?;

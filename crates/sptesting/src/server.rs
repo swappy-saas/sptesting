@@ -48,6 +48,9 @@ const HASH_LENGTH: usize = 20;
 /// Age beyond which a `mut` copy is considered abandoned (process killed).
 pub const ABANDONED_COPY_SECONDS: u64 = 3600;
 
+/// Key of the advisory lock that serializes the creation of the metadata tables.
+const META_SCHEMA_LOCK: i64 = 0x5350_5445_5354_4d53;
+
 static COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +264,61 @@ impl Server {
             Err(error) if is_duplicate(&error) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Creates the tables of the metadata database `name` (which exists) if they are missing.
+    /// Processes that do it at the same time take turns under a session advisory lock: creating
+    /// a table at the same time as another session can fail on the catalogs even with
+    /// `IF NOT EXISTS`.
+    pub async fn create_meta_schema(&self, name: &str) -> Result<()> {
+        let mut meta = self.connect(name).await?;
+        sqlx::query(
+            r#"
+            -- sptesting:lock_meta_schema
+            SELECT pg_advisory_lock($1)
+            "#,
+        )
+        .bind(META_SCHEMA_LOCK)
+        .execute(&mut meta)
+        .await?;
+        let created = Self::create_meta_tables(&mut meta).await;
+        let unlocked = sqlx::query(
+            r#"
+            -- sptesting:unlock_meta_schema
+            SELECT pg_advisory_unlock($1)
+            "#,
+        )
+        .bind(META_SCHEMA_LOCK)
+        .execute(&mut meta)
+        .await;
+        meta.close().await?;
+        created?;
+        unlocked?;
+        Ok(())
+    }
+
+    async fn create_meta_tables(meta: &mut PgConnection) -> Result<()> {
+        for statement in [
+            r#"
+            -- sptesting:meta_schema_cache
+            CREATE TABLE IF NOT EXISTS schema_cache (
+                hash text PRIMARY KEY,
+                schema jsonb NOT NULL
+            )
+            "#,
+            r#"
+            -- sptesting:meta_last_used
+            CREATE TABLE IF NOT EXISTS last_used (
+                hash text NOT NULL,
+                kind text NOT NULL,
+                used_at timestamptz NOT NULL,
+                PRIMARY KEY (hash, kind)
+            )
+            "#,
+        ] {
+            sqlx::raw_sql(statement).execute(&mut *meta).await?;
+        }
+        Ok(())
     }
 
     /// Drops a database (template included), terminating remaining connections. A database
@@ -565,6 +623,47 @@ pub fn quote_literal(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several processes initialize the metadata tables of a new database at the same time:
+    /// none fails, and the tables exist afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_metadata_initializations_do_not_fail() -> Result<()> {
+        const INITIALIZATIONS: usize = 8;
+        let url = crate::database_url()?;
+        let admin: PgConnectOptions = url
+            .parse()
+            .map_err(crate::error::ScenarioError::InvalidDatabaseUrl)?;
+        let server = std::sync::Arc::new(Server::new(admin));
+        let name = format!("{PREFIX}meta_test_{}", std::process::id());
+        let mut conn = server.connect_admin().await?;
+        server.drop_database(&mut conn, &name).await?;
+        server.create_database_if_missing(&mut conn, &name).await?;
+        let mut tasks = Vec::new();
+        for _ in 0..INITIALIZATIONS {
+            let (server, name) = (server.clone(), name.clone());
+            tasks.push(tokio::spawn(async move {
+                server.create_meta_schema(&name).await
+            }));
+        }
+        let mut failures = Vec::new();
+        for task in tasks {
+            if let Ok(Err(error)) = task.await {
+                failures.push(error.to_string());
+            }
+        }
+        let mut meta = server.connect(&name).await?;
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_tables WHERE tablename IN ('schema_cache', 'last_used')",
+        )
+        .fetch_one(&mut meta)
+        .await?;
+        meta.close().await?;
+        server.drop_database(&mut conn, &name).await?;
+        conn.close().await?;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(tables, 2);
+        Ok(())
+    }
 
     #[test]
     fn names_are_parsed_by_kind() {
