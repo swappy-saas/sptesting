@@ -14,6 +14,8 @@
 - The rename that publishes a template or a read copy waits for the session that loaded it to be
   gone, instead of paying the 100 ms check interval of the server.
 
+- A process runs at most 4 `CREATE DATABASE` at a time (templates, read copies and `mut` copies):
+  the copy is limited by the file system, and its throughput falls when many run together.
 - Cleanup by retention spares the templates and read copies of the current graph of the
   project; only the size cap applies to them.
 - `sptesting` requires exactly the same version of `sptesting_macros` (`=X.Y.Z`).

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::{Result, ScenarioError};
 use crate::schema::quote_ident;
@@ -57,6 +58,19 @@ const META_SCHEMA_LOCK: i64 = 0x5350_5445_5354_4d53;
 const SESSION_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_EXIT_FIRST_POLL: Duration = Duration::from_millis(1);
 const SESSION_EXIT_LAST_POLL: Duration = Duration::from_millis(8);
+
+/// `CREATE DATABASE` copies the files of its template and forces checkpoints: the throughput of
+/// the file system falls when many copies run together, so a process runs at most this many at a
+/// time (templates, read copies and `mut` copies alike).
+const MAX_CONCURRENT_COPIES: usize = 4;
+
+static COPY_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_COPIES);
+
+/// Waits for one of the copy slots; it is given back when the permit is dropped.
+async fn copy_slot() -> Option<SemaphorePermit<'static>> {
+    // The semaphore is never closed.
+    COPY_SLOTS.acquire().await.ok()
+}
 
 static COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -251,13 +265,16 @@ impl Server {
         template: &str,
         comment: &str,
     ) -> Result<()> {
-        sqlx::raw_sql(AssertSqlSafe(format!(
+        let slot = copy_slot().await;
+        let created = sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {} TEMPLATE {} STRATEGY {COPY_STRATEGY}",
             quote_ident(name),
             quote_ident(template)
         )))
         .execute(&mut *conn)
-        .await?;
+        .await;
+        drop(slot);
+        created?;
         sqlx::raw_sql(AssertSqlSafe(format!(
             "COMMENT ON DATABASE {} IS {}",
             quote_ident(name),
@@ -313,6 +330,7 @@ impl Server {
         sqlx::raw_sql("SET icu_validation_level = 'error'")
             .execute(&mut *conn)
             .await?;
+        let slot = copy_slot().await;
         let created = sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu \
              ICU_LOCALE {} LC_COLLATE 'C' LC_CTYPE 'C' STRATEGY {COPY_STRATEGY}",
@@ -321,6 +339,7 @@ impl Server {
         )))
         .execute(&mut *conn)
         .await;
+        drop(slot);
         sqlx::raw_sql("RESET icu_validation_level")
             .execute(&mut *conn)
             .await?;
@@ -844,6 +863,51 @@ mod tests {
         server.rename_database(&mut conn, &from, &to).await?;
         assert!(server.exists(&mut conn, &to).await?);
         server.drop_database(&mut conn, &to).await?;
+        conn.close().await?;
+        Ok(())
+    }
+
+    /// With every copy slot taken, a copy waits; it goes through as soon as a slot is free.
+    #[tokio::test]
+    async fn copies_wait_for_a_free_slot() -> Result<()> {
+        let url = crate::database_url()?;
+        let admin: PgConnectOptions = url
+            .parse()
+            .map_err(crate::error::ScenarioError::InvalidDatabaseUrl)?;
+        let server = Server::new(admin);
+        let name = format!("{PREFIX}copy_slot_test_{}", std::process::id());
+        let mut conn = server.connect_admin().await?;
+        server.drop_database(&mut conn, &name).await?;
+
+        let mut slots = Vec::new();
+        for _ in 0..MAX_CONCURRENT_COPIES {
+            slots.push(copy_slot().await);
+        }
+        let copy = {
+            let (server, name) = (server.clone(), name.clone());
+            tokio::spawn(async move {
+                let mut conn = server.connect_admin().await?;
+                let created = server
+                    .create_database(&mut conn, &name, "template0", "copy slot test")
+                    .await;
+                conn.close().await?;
+                created
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !copy.is_finished(),
+            "the copy waits while every slot is taken"
+        );
+        assert!(!server.exists(&mut conn, &name).await?);
+
+        slots.pop();
+        if let Ok(created) = copy.await {
+            created?;
+        }
+        assert!(server.exists(&mut conn, &name).await?);
+        drop(slots);
+        server.drop_database(&mut conn, &name).await?;
         conn.close().await?;
         Ok(())
     }
