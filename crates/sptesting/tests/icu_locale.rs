@@ -10,7 +10,8 @@ use common::{BoxResult, TempProject, unique_tag};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const LIBRARY: &str = "{ pg: { libraries: { central: { name: 'Central' } } } }";
-const BRANCH: &str = "(import '../library.jsonnet') + { pg+: { libraries+: { annex: { name: 'Annex' } } } }";
+const BRANCH: &str =
+    "(import '../library.jsonnet') + { pg+: { libraries+: { annex: { name: 'Annex' } } } }";
 
 fn project(config: &str) -> BoxResult<(TempProject, Project)> {
     let temp = TempProject::new(&[("library", LIBRARY), ("library/branch", BRANCH)])?;
@@ -53,7 +54,11 @@ async fn an_icu_locale_gives_accent_aware_case_mapping_matching_and_ordering() -
         "the byte ordering of the `C` collation is not the one of the database"
     );
     assert_eq!(
-        text(pool, "SELECT datlocprovider::text FROM pg_database WHERE datname = current_database()").await?,
+        text(
+            pool,
+            "SELECT datlocprovider::text FROM pg_database WHERE datname = current_database()"
+        )
+        .await?,
         "i"
     );
     assert_eq!(
@@ -76,8 +81,16 @@ async fn every_copy_inherits_the_icu_locale() -> TestResult {
         ("library/branch", Access::Mutable),
     ] {
         let opened = project.open_scenario(scenario, access, None).await?;
-        assert_eq!(text(opened.db(), "SELECT lower('É')").await?, "é", "{scenario}");
-        assert_eq!(text(opened.db(), SORTED).await?, "a,A,b,B,e,é,z", "{scenario}");
+        assert_eq!(
+            text(opened.db(), "SELECT lower('É')").await?,
+            "é",
+            "{scenario}"
+        );
+        assert_eq!(
+            text(opened.db(), SORTED).await?,
+            "a,A,b,B,e,é,z",
+            "{scenario}"
+        );
         opened.db().close().await;
         if access == Access::Mutable {
             project.drop_copy(opened.database()).await?;
@@ -149,7 +162,13 @@ fn a_malformed_locale_is_refused_by_the_configuration() -> TestResult {
     let Err(error) = Project::from_env(&temp.root) else {
         return Err("a malformed locale was accepted".into());
     };
-    assert!(matches!(error, ScenarioError::InvalidSetting { key: "icu_locale", .. }));
+    assert!(matches!(
+        error,
+        ScenarioError::InvalidSetting {
+            key: "icu_locale",
+            ..
+        }
+    ));
     Ok(())
 }
 
@@ -167,7 +186,10 @@ async fn an_unknown_locale_is_refused_by_the_server() -> TestResult {
         matches!(error, ScenarioError::IcuLocaleRejected { .. }),
         "{error}"
     );
-    assert!(error.to_string().contains("icu_locale = \"zz-ZZ\""), "{error}");
+    assert!(
+        error.to_string().contains("icu_locale = \"zz-ZZ\""),
+        "{error}"
+    );
     project.purge().await?;
     Ok(())
 }

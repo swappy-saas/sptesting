@@ -92,7 +92,10 @@ impl ScenarioGraph {
         let relations = config.relations.as_deref().map(read_file).transpose()?;
         let mut files = Vec::new();
         collect_scenario_files(&config.scenarios, &config.scenarios, &mut files)?;
-        Self::from_files(root_hash(&schema, relations.as_deref(), config.icu_locale.as_deref()), files)
+        Self::from_files(
+            root_hash(&schema, relations.as_deref(), config.icu_locale.as_deref()),
+            files,
+        )
     }
 
     pub fn from_files(root_hash: String, files: Vec<ScenarioFile>) -> Result<Self> {

@@ -271,8 +271,7 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>> {
 const DURATION_EXPECTED: &str = "a number followed by s, m, h or d (e.g. \"24h\")";
 const SIZE_EXPECTED: &str = "a number followed by B, KB, MB, GB or TB (e.g. \"4GB\")";
 
-const ICU_LOCALE_EXPECTED: &str =
-    "an ICU locale identifier made of a language and optional subtags (e.g. \"en-US\", \"fr-FR\", \"und\")";
+const ICU_LOCALE_EXPECTED: &str = "an ICU locale identifier made of a language and optional subtags (e.g. \"en-US\", \"fr-FR\", \"und\")";
 
 /// Is `value` shaped like an ICU locale identifier (`en`, `en-US`, `fr_FR`, `und`, `zh-Hant-TW`)?
 /// The server checks the language itself when it creates the database.
@@ -280,10 +279,14 @@ fn is_icu_locale(value: &str) -> bool {
     let mut subtags = value.split(['-', '_']);
     let language = subtags.next().unwrap_or_default();
     (2..=3).contains(&language.len())
-        && language.chars().all(|character| character.is_ascii_alphabetic())
+        && language
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
         && subtags.all(|subtag| {
             (1..=8).contains(&subtag.len())
-                && subtag.chars().all(|character| character.is_ascii_alphanumeric())
+                && subtag
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
         })
 }
 
@@ -474,10 +477,30 @@ mod tests {
 
     #[test]
     fn icu_locales_are_checked_for_their_shape() {
-        for valid in ["en", "en-US", "en_US", "fr-FR", "und", "zh-Hant-TW", "sr-Latn"] {
+        for valid in [
+            "en",
+            "en-US",
+            "en_US",
+            "fr-FR",
+            "und",
+            "zh-Hant-TW",
+            "sr-Latn",
+        ] {
             assert!(is_icu_locale(valid), "{valid}");
         }
-        for invalid in ["", "e", "english", "en-", "-US", "en--US", "en US", "en-US'", "en_US.UTF-8", "C", "1n"] {
+        for invalid in [
+            "",
+            "e",
+            "english",
+            "en-",
+            "-US",
+            "en--US",
+            "en US",
+            "en-US'",
+            "en_US.UTF-8",
+            "C",
+            "1n",
+        ] {
             assert!(!is_icu_locale(invalid), "{invalid}");
         }
     }
@@ -495,12 +518,21 @@ mod tests {
         write("")?;
         assert_eq!(Config::load(dir.path())?.icu_locale, None);
         write("icu_locale = \"en-US\"\n")?;
-        assert_eq!(Config::load(dir.path())?.icu_locale.as_deref(), Some("en-US"));
+        assert_eq!(
+            Config::load(dir.path())?.icu_locale.as_deref(),
+            Some("en-US")
+        );
         write("icu_locale = \"en_US.UTF-8\"\n")?;
         let Err(error) = Config::load(dir.path()) else {
             return Err("a malformed locale was accepted".into());
         };
-        assert!(matches!(error, ScenarioError::InvalidSetting { key: "icu_locale", .. }));
+        assert!(matches!(
+            error,
+            ScenarioError::InvalidSetting {
+                key: "icu_locale",
+                ..
+            }
+        ));
         assert!(error.to_string().contains("en_US.UTF-8"), "{error}");
         Ok(())
     }
