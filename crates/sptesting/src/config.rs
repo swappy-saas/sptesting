@@ -43,6 +43,7 @@ struct RawConfig {
     max_cache_size: Option<String>,
     build_concurrency: Option<usize>,
     servers_dir: Option<PathBuf>,
+    icu_locale: Option<String>,
 }
 
 /// Resolved configuration: all paths are absolute.
@@ -69,6 +70,11 @@ pub struct Config {
     /// Directory of the servers and binaries that sptesting launches (embedded Postgres,
     /// Valkey), as an absolute path; `None` for the default (`~/.cache/sptesting`).
     pub servers_dir: Option<PathBuf>,
+    /// ICU locale of the test databases (`icu_locale` key, e.g. `en-US`): the databases are
+    /// created in UTF-8 with the ICU provider and that locale, whatever the locale of the
+    /// server's cluster (case mapping, ordering, `ILIKE`). `None` (key absent): they inherit the
+    /// locale of the cluster. The value is part of the hash of every template.
+    pub icu_locale: Option<String>,
 }
 
 impl Config {
@@ -180,6 +186,16 @@ impl Config {
                 })
             })
             .transpose()?;
+        let icu_locale = raw
+            .icu_locale
+            .map(|value| {
+                if is_icu_locale(&value) {
+                    Ok(value)
+                } else {
+                    Err(invalid("icu_locale", &value, ICU_LOCALE_EXPECTED))
+                }
+            })
+            .transpose()?;
         Ok(Self {
             schema: root.join(raw.schema),
             scenarios: root.join(raw.scenarios),
@@ -189,6 +205,7 @@ impl Config {
             max_cache_size,
             build_concurrency,
             servers_dir,
+            icu_locale,
             root,
         })
     }
@@ -253,6 +270,25 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>> {
 
 const DURATION_EXPECTED: &str = "a number followed by s, m, h or d (e.g. \"24h\")";
 const SIZE_EXPECTED: &str = "a number followed by B, KB, MB, GB or TB (e.g. \"4GB\")";
+
+const ICU_LOCALE_EXPECTED: &str = "an ICU locale identifier made of a language and optional subtags (e.g. \"en-US\", \"fr-FR\", \"und\")";
+
+/// Is `value` shaped like an ICU locale identifier (`en`, `en-US`, `fr_FR`, `und`, `zh-Hant-TW`)?
+/// The server checks the language itself when it creates the database.
+fn is_icu_locale(value: &str) -> bool {
+    let mut subtags = value.split(['-', '_']);
+    let language = subtags.next().unwrap_or_default();
+    (2..=3).contains(&language.len())
+        && language
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        && subtags.all(|subtag| {
+            (1..=8).contains(&subtag.len())
+                && subtag
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        })
+}
 
 /// Splits `"24h"` into its number and its unit.
 fn split_unit(value: &str) -> Option<(u64, &str)> {
@@ -437,6 +473,68 @@ mod tests {
         assert_eq!(parse_duration("24"), None);
         assert_eq!(parse_duration("h"), None);
         assert_eq!(parse_duration("2w"), None);
+    }
+
+    #[test]
+    fn icu_locales_are_checked_for_their_shape() {
+        for valid in [
+            "en",
+            "en-US",
+            "en_US",
+            "fr-FR",
+            "und",
+            "zh-Hant-TW",
+            "sr-Latn",
+        ] {
+            assert!(is_icu_locale(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "e",
+            "english",
+            "en-",
+            "-US",
+            "en--US",
+            "en US",
+            "en-US'",
+            "en_US.UTF-8",
+            "C",
+            "1n",
+        ] {
+            assert!(!is_icu_locale(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn the_icu_locale_is_read_from_the_configuration_and_rejected_when_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = project_dir()?;
+        let write = |extra: &str| {
+            std::fs::write(
+                dir.path().join(CONFIG_FILE),
+                format!("schema = \"s.sql\"\nscenarios = \"s\"\n{extra}"),
+            )
+        };
+        write("")?;
+        assert_eq!(Config::load(dir.path())?.icu_locale, None);
+        write("icu_locale = \"en-US\"\n")?;
+        assert_eq!(
+            Config::load(dir.path())?.icu_locale.as_deref(),
+            Some("en-US")
+        );
+        write("icu_locale = \"en_US.UTF-8\"\n")?;
+        let Err(error) = Config::load(dir.path()) else {
+            return Err("a malformed locale was accepted".into());
+        };
+        assert!(matches!(
+            error,
+            ScenarioError::InvalidSetting {
+                key: "icu_locale",
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("en_US.UTF-8"), "{error}");
+        Ok(())
     }
 
     #[test]

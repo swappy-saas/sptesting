@@ -281,6 +281,21 @@ pub enum ScenarioError {
     UnknownRedisDatabase { scenario: String, database: String },
     #[error("invalid DATABASE_URL: {0}")]
     InvalidDatabaseUrl(#[source] sqlx::Error),
+    #[error(
+        "`icu_locale = \"{locale}\"` needs a PostgreSQL server built with ICU, version 16 or \
+         later; this one is {server_version} and {reason}"
+    )]
+    IcuUnavailable {
+        locale: String,
+        server_version: String,
+        reason: &'static str,
+    },
+    #[error("the server rejected `icu_locale = \"{locale}\"`: {source}")]
+    IcuLocaleRejected {
+        locale: String,
+        #[source]
+        source: sqlx::Error,
+    },
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("schema file {path} failed to apply: {source}")]

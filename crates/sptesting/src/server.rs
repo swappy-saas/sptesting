@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row};
 
-use crate::error::Result;
+use crate::error::{Result, ScenarioError};
 use crate::schema::quote_ident;
 
 /// Role used by read tests (shared by all projects on the server), without login privilege:
@@ -233,6 +233,82 @@ impl Server {
         )))
         .execute(&mut *conn)
         .await?;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "COMMENT ON DATABASE {} IS {}",
+            quote_ident(name),
+            quote_literal(comment)
+        )))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Creates the empty database of a root template (a copy of `template0`). With an ICU locale
+    /// it is created in UTF-8 with the ICU provider and that locale, independently of the
+    /// locale of the cluster (`LC_COLLATE` and `LC_CTYPE` are pinned to `C`: with the ICU
+    /// provider, the default collation, case mapping and `ILIKE` come from ICU).
+    pub async fn create_root_database(
+        &self,
+        conn: &mut PgConnection,
+        name: &str,
+        comment: &str,
+        icu_locale: Option<&str>,
+    ) -> Result<()> {
+        let Some(locale) = icu_locale else {
+            return self.create_database(conn, name, "template0", comment).await;
+        };
+        let (version, number): (String, i32) = sqlx::query_as(
+            r#"
+            -- sptesting:server_version
+            SELECT current_setting('server_version'), current_setting('server_version_num')::int
+            "#,
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let unavailable = |reason| ScenarioError::IcuUnavailable {
+            locale: locale.to_owned(),
+            server_version: version.clone(),
+            reason,
+        };
+        if number < MIN_ICU_DATABASE_VERSION {
+            return Err(unavailable("predates `icu_validation_level`"));
+        }
+        let with_icu: bool = sqlx::query_scalar(
+            r#"
+            -- sptesting:server_has_icu
+            SELECT EXISTS (SELECT 1 FROM pg_collation WHERE collprovider = 'i')
+            "#,
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if !with_icu {
+            return Err(unavailable("was built without ICU"));
+        }
+        // By default the server only warns about a locale it does not know.
+        sqlx::raw_sql("SET icu_validation_level = 'error'")
+            .execute(&mut *conn)
+            .await?;
+        let created = sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu \
+             ICU_LOCALE {} LC_COLLATE 'C' LC_CTYPE 'C' STRATEGY {COPY_STRATEGY}",
+            quote_ident(name),
+            quote_literal(locale)
+        )))
+        .execute(&mut *conn)
+        .await;
+        sqlx::raw_sql("RESET icu_validation_level")
+            .execute(&mut *conn)
+            .await?;
+        if let Err(source) = created {
+            return Err(if has_code(&source, ICU_LOCALE_REJECTED_CODES) {
+                ScenarioError::IcuLocaleRejected {
+                    locale: locale.to_owned(),
+                    source,
+                }
+            } else {
+                source.into()
+            });
+        }
         sqlx::raw_sql(AssertSqlSafe(format!(
             "COMMENT ON DATABASE {} IS {}",
             quote_ident(name),
@@ -528,6 +604,14 @@ impl Server {
         Ok(())
     }
 }
+
+/// First server version (`server_version_num`) that can refuse an unknown ICU locale
+/// (`icu_validation_level`, PostgreSQL 16).
+const MIN_ICU_DATABASE_VERSION: i32 = 160_000;
+
+/// SQLSTATEs of `CREATE DATABASE` when the ICU locale is not acceptable: `invalid_parameter_value`,
+/// `undefined_object`, `feature_not_supported`, `syntax_error`.
+const ICU_LOCALE_REJECTED_CODES: &[&str] = &["22023", "42704", "0A000", "42601"];
 
 /// Copy strategy of `CREATE DATABASE … TEMPLATE`. FILE_COPY is faster than WAL_LOG for the
 /// small template databases that tests build.

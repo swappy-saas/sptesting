@@ -69,6 +69,7 @@ a `pg` namespace (see [Scenario format](#scenario-format)). Version 0.5 adds the
    # max_cache_size = "4GB"                 # optional, cap on the size of all sptesting databases
    # build_concurrency = 8                  # optional, templates built at once, at least 1
    # servers_dir = "~/.cache/sptesting"     # optional, where the embedded Postgres and Valkey live (default: ~/.cache/sptesting)
+   # icu_locale = "en-US"                   # optional, ICU locale of the test databases (default: the one of the cluster)
    ```
 
    The file is searched for from the directory of the test crate (fixed at compile time), then
@@ -901,6 +902,40 @@ one test after the other: each template starts as soon as its parent is built, w
 scenario that cannot be built or does not exist only fails the tests that use it. Running a
 single test therefore also builds the templates of the other scenarios of its binary, the first
 time.
+
+## Locale of the test databases
+
+By default the databases created by sptesting inherit the locale of the Postgres cluster, which
+is the one of the machine that ran `initdb`: `C` on a minimal build host, `en_US.UTF-8` on a
+laptop. `lower('É')` returns `É` in the first case and `é` in the second, and text is ordered
+by bytes or by dictionary, so the same test can pass on one machine and fail on another. To
+test against the locale of production, set `icu_locale`:
+
+```toml
+icu_locale = "en-US"
+```
+
+The root database of the schema is then created in UTF-8 with the ICU provider and that locale
+(`CREATE DATABASE … TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US'
+LC_COLLATE 'C' LC_CTYPE 'C'`), whatever the cluster: case mapping, `ILIKE`, regular
+expressions and ordering come from ICU. Every template and copy derived from it inherits the
+locale, and the value is part of the hash of the templates, so databases built with another
+value (or without the key) are never reused. ICU is used rather than libc because it does not
+depend on the locales installed on the machine (a minimal container may have none, and the
+libc ordering rules of macOS differ from glibc's).
+
+- The embedded Postgres (PostgreSQL 18, macOS and Linux, x86_64 and aarch64) is built with ICU.
+  An external server (`DATABASE_URL`) must be PostgreSQL 16 or later built with ICU; otherwise
+  sptesting stops with an error naming `icu_locale`. A value the server does not know is
+  refused the same way, and a value that is not shaped like a locale identifier (`en-US`,
+  `fr_FR`, `und`, `zh-Hant-TW`…) when `sptesting.toml` is read.
+- **Remaining difference with a production server on libc `en_US.UTF-8`**: ICU en-US follows
+  the Unicode CLDR collation tables and glibc `en_US.UTF-8` the ISO 14651 ones (which vary with
+  the glibc version), so the relative order of punctuation, spaces and symbols, and of some
+  rare accented or case-variant characters, can still differ between the two. Case mapping and
+  `ILIKE` on letters agree, and so does the ordering of plain alphabetic text; a test whose
+  expectation depends on how punctuation or symbols sort against letters and digits can still
+  differ from production.
 
 ## Cleanup and retention
 
