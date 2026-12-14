@@ -13,7 +13,7 @@
   hash of the root template, hence of every template: a cache built without the key (or with
   another locale) is never reused. Without the key nothing changes, templates included.
 - `Config::icu_locale`, and the errors `ScenarioError::IcuUnavailable` (server older than
-  PostgreSQL 15 or built without ICU, e.g. an external server behind `DATABASE_URL`) and
+  PostgreSQL 16 or built without ICU, e.g. an external server behind `DATABASE_URL`) and
   `ScenarioError::IcuLocaleRejected` (the server does not accept the locale). A value that is not
   shaped like an ICU locale identifier is refused when `sptesting.toml` is read
   (`ScenarioError::InvalidSetting`).

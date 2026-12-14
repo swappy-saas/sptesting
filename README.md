@@ -925,7 +925,7 @@ depend on the locales installed on the machine (a minimal container may have non
 libc ordering rules of macOS differ from glibc's).
 
 - The embedded Postgres (PostgreSQL 18, macOS and Linux, x86_64 and aarch64) is built with ICU.
-  An external server (`DATABASE_URL`) must be PostgreSQL 15 or later built with ICU; otherwise
+  An external server (`DATABASE_URL`) must be PostgreSQL 16 or later built with ICU; otherwise
   sptesting stops with an error naming `icu_locale`. A value the server does not know is
   refused the same way, and a value that is not shaped like a locale identifier (`en-US`,
   `fr_FR`, `und`, `zh-Hant-TW`…) when `sptesting.toml` is read.

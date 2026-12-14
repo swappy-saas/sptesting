@@ -271,7 +271,7 @@ impl Server {
             reason,
         };
         if number < MIN_ICU_DATABASE_VERSION {
-            return Err(unavailable("predates the ICU provider of databases"));
+            return Err(unavailable("predates `icu_validation_level`"));
         }
         let with_icu: bool = sqlx::query_scalar(
             r#"
@@ -284,6 +284,10 @@ impl Server {
         if !with_icu {
             return Err(unavailable("was built without ICU"));
         }
+        // By default the server only warns about a locale it does not know.
+        sqlx::raw_sql("SET icu_validation_level = 'error'")
+            .execute(&mut *conn)
+            .await?;
         let created = sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu \
              ICU_LOCALE {} LC_COLLATE 'C' LC_CTYPE 'C' STRATEGY {COPY_STRATEGY}",
@@ -292,6 +296,9 @@ impl Server {
         )))
         .execute(&mut *conn)
         .await;
+        sqlx::raw_sql("RESET icu_validation_level")
+            .execute(&mut *conn)
+            .await?;
         if let Err(source) = created {
             return Err(if has_code(&source, ICU_LOCALE_REJECTED_CODES) {
                 ScenarioError::IcuLocaleRejected {
@@ -598,8 +605,9 @@ impl Server {
     }
 }
 
-/// First server version (`server_version_num`) whose databases can have an ICU locale.
-const MIN_ICU_DATABASE_VERSION: i32 = 150_000;
+/// First server version (`server_version_num`) that can refuse an unknown ICU locale
+/// (`icu_validation_level`, PostgreSQL 16).
+const MIN_ICU_DATABASE_VERSION: i32 = 160_000;
 
 /// SQLSTATEs of `CREATE DATABASE` when the ICU locale is not acceptable: `invalid_parameter_value`,
 /// `undefined_object`, `feature_not_supported`, `syntax_error`.
