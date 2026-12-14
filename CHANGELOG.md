@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.4
+
+### Added
+
+- **`icu_locale`** key of `sptesting.toml` (e.g. `icu_locale = "en-US"`): the root database of a
+  schema is created with `TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE
+  '<value>'` (`LC_COLLATE` and `LC_CTYPE` pinned to `C`), instead of inheriting the locale of the
+  cluster, which depends on the machine that ran `initdb`. Case mapping (`lower('É')`), `ILIKE`,
+  regular expressions and ordering then behave like a UTF-8 / en-US database on any machine,
+  and the child templates, read-only copies and `mut` copies inherit it. The value is part of the
+  hash of the root template, hence of every template: a cache built without the key (or with
+  another locale) is never reused. Without the key nothing changes, templates included.
+- `Config::icu_locale`, and the errors `ScenarioError::IcuUnavailable` (server older than
+  PostgreSQL 15 or built without ICU, e.g. an external server behind `DATABASE_URL`) and
+  `ScenarioError::IcuLocaleRejected` (the server does not accept the locale). A value that is not
+  shaped like an ICU locale identifier is refused when `sptesting.toml` is read
+  (`ScenarioError::InvalidSetting`).
+
 ## 0.6.3
 
 ### Added

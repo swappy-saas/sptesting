@@ -54,8 +54,9 @@ pub struct ScenarioGraph {
     nodes: BTreeMap<String, ScenarioNode>,
 }
 
-/// Hash of the root template: schema + relation aliases (both affect every row).
-pub fn root_hash(schema: &[u8], relations: Option<&[u8]>) -> String {
+/// Hash of the root template: schema + relation aliases (both affect every row) + ICU locale of
+/// the databases (absent: the hash is the one of a project without the `icu_locale` key).
+pub fn root_hash(schema: &[u8], relations: Option<&[u8]>, icu_locale: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(FORMAT_VERSION.as_bytes());
     hasher.update([0]);
@@ -63,6 +64,11 @@ pub fn root_hash(schema: &[u8], relations: Option<&[u8]>) -> String {
     hasher.update([0]);
     if let Some(relations) = relations {
         hasher.update(relations);
+    }
+    if let Some(locale) = icu_locale {
+        hasher.update([0]);
+        hasher.update(b"icu_locale=");
+        hasher.update(locale.as_bytes());
     }
     hex(&hasher.finalize())
 }
@@ -86,7 +92,7 @@ impl ScenarioGraph {
         let relations = config.relations.as_deref().map(read_file).transpose()?;
         let mut files = Vec::new();
         collect_scenario_files(&config.scenarios, &config.scenarios, &mut files)?;
-        Self::from_files(root_hash(&schema, relations.as_deref()), files)
+        Self::from_files(root_hash(&schema, relations.as_deref(), config.icu_locale.as_deref()), files)
     }
 
     pub fn from_files(root_hash: String, files: Vec<ScenarioFile>) -> Result<Self> {
@@ -410,6 +416,24 @@ mod tests {
     use super::*;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn the_icu_locale_is_part_of_the_root_hash_and_its_absence_changes_nothing() {
+        let (schema, relations) = (b"CREATE TABLE t ();".as_slice(), Some(b"{}".as_slice()));
+        let plain = root_hash(schema, relations, None);
+        let en_us = root_hash(schema, relations, Some("en-US"));
+        let fr_fr = root_hash(schema, relations, Some("fr-FR"));
+        assert_ne!(plain, en_us);
+        assert_ne!(en_us, fr_fr);
+        assert_eq!(en_us, root_hash(schema, relations, Some("en-US")));
+        let mut hasher = Sha256::new();
+        hasher.update(FORMAT_VERSION.as_bytes());
+        hasher.update([0]);
+        hasher.update(schema);
+        hasher.update([0]);
+        hasher.update(b"{}");
+        assert_eq!(plain, hex(&hasher.finalize()));
+    }
 
     fn file(id: &str, content: &str) -> ScenarioFile {
         ScenarioFile {

@@ -376,11 +376,11 @@ impl Project {
         // Interrupted build left by a killed process (we hold the hash lock).
         self.server.drop_database(admin, &building).await?;
         self.server
-            .create_database(
+            .create_root_database(
                 admin,
                 &building,
-                "template0",
                 &format!("{TEMPLATE_COMMENT}{} {SCHEMA_LABEL}", self.namespace),
+                self.config.icu_locale.as_deref(),
             )
             .await?;
         let mut conn = self.server.connect(&building).await?;
