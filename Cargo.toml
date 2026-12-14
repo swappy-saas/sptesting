@@ -12,7 +12,7 @@ categories = ["development-tools::testing", "database"]
 
 [workspace.dependencies]
 chrono = "0.4.45"
-sptesting_macros = { path = "crates/sptesting_macros", version = "0.6.4" }
+sptesting_macros = { path = "crates/sptesting_macros", version = "=0.6.4" }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
