@@ -2122,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "sptesting"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "sptesting_macros"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "chrono",
  "proc-macro2",
