@@ -23,7 +23,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnectOptions;
@@ -51,6 +51,12 @@ pub const ABANDONED_COPY_SECONDS: u64 = 3600;
 
 /// Key of the advisory lock that serializes the creation of the metadata tables.
 const META_SCHEMA_LOCK: i64 = 0x5350_5445_5354_4d53;
+
+/// How long a rename waits for the sessions of a database to exit, and the pauses between two
+/// checks (doubling from the first to the last).
+const SESSION_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_EXIT_FIRST_POLL: Duration = Duration::from_millis(1);
+const SESSION_EXIT_LAST_POLL: Duration = Duration::from_millis(8);
 
 static COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -464,12 +470,17 @@ impl Server {
         }
     }
 
+    /// Renames a database whose connections the caller has closed. The server refuses to rename
+    /// a database while a session is attached to it and rechecks every 100 ms: the backend of a
+    /// connection that was just closed may not have exited yet, so the rename starts once no
+    /// client session is left.
     pub async fn rename_database(
         &self,
         conn: &mut PgConnection,
         from: &str,
         to: &str,
     ) -> Result<()> {
+        self.wait_until_unused(conn, from).await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
             "ALTER DATABASE {} RENAME TO {}",
             quote_ident(from),
@@ -478,6 +489,35 @@ impl Server {
         .execute(conn)
         .await?;
         Ok(())
+    }
+
+    /// Waits, at most [`SESSION_EXIT_TIMEOUT`], until no client session is attached to a
+    /// database (the server cancels its own workers, autovacuum included, by itself). It is
+    /// still the server that decides whether the database is in use: a session that outlives the
+    /// delay is left to the statement that follows.
+    async fn wait_until_unused(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
+        let started = Instant::now();
+        let mut pause = SESSION_EXIT_FIRST_POLL;
+        while started.elapsed() < SESSION_EXIT_TIMEOUT
+            && self.client_sessions(conn, name).await? > 0
+        {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(SESSION_EXIT_LAST_POLL);
+        }
+        Ok(())
+    }
+
+    async fn client_sessions(&self, conn: &mut PgConnection, name: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            r#"
+            -- sptesting:client_sessions
+            SELECT count(*) FROM pg_stat_activity
+            WHERE datname = $1 AND backend_type = 'client backend'
+            "#,
+        )
+        .bind(name)
+        .fetch_one(conn)
+        .await?)
     }
 
     pub async fn mark_template(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
@@ -765,6 +805,41 @@ mod tests {
         conn.close().await?;
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(tables, 2);
+        Ok(())
+    }
+
+    /// A rename started while a client is still connected goes through once that client leaves.
+    #[tokio::test]
+    async fn a_rename_waits_for_the_client_sessions_to_leave() -> Result<()> {
+        let url = crate::database_url()?;
+        let admin: PgConnectOptions = url
+            .parse()
+            .map_err(crate::error::ScenarioError::InvalidDatabaseUrl)?;
+        let server = Server::new(admin);
+        let from = format!("{PREFIX}rename_test_{}_from", std::process::id());
+        let to = format!("{PREFIX}rename_test_{}_to", std::process::id());
+        let mut conn = server.connect_admin().await?;
+        server.drop_database(&mut conn, &from).await?;
+        server.drop_database(&mut conn, &to).await?;
+        server
+            .create_database(&mut conn, &from, "template0", "rename test")
+            .await?;
+
+        let session = server.connect(&from).await?;
+        assert_eq!(server.client_sessions(&mut conn, &from).await?, 1);
+        let leaving = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            session.close().await
+        });
+        server.rename_database(&mut conn, &from, &to).await?;
+        if let Ok(closed) = leaving.await {
+            closed?;
+        }
+
+        assert!(!server.exists(&mut conn, &from).await?);
+        assert!(server.exists(&mut conn, &to).await?);
+        server.drop_database(&mut conn, &to).await?;
+        conn.close().await?;
         Ok(())
     }
 

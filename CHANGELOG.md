@@ -11,6 +11,8 @@
   (at most `build_concurrency` in flight), a template needed by several tests is built once, and
   a template that fails to build fails only the tests that depend on it. The hashes and names of
   the databases, and the content of the templates, are unchanged.
+- The rename that publishes a template or a read copy waits for the session that loaded it to be
+  gone, instead of paying the 100 ms check interval of the server.
 
 ### Removed
 
