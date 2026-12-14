@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Templates are built on demand.** Opening a scenario builds its own template and those of its
+  ancestors that do not exist, instead of the templates of every scenario named by a
+  `#[scenario]` of the test binary: running one test of a large binary no longer builds the
+  templates of the other tests. Tests that need different templates build them at the same time
+  (at most `build_concurrency` in flight), a template needed by several tests is built once, and
+  a template that fails to build fails only the tests that depend on it. The hashes and names of
+  the databases, and the content of the templates, are unchanged.
+
+### Removed
+
+- The registration of scenarios when a test binary starts (`inventory` dependency, hidden
+  `__private` items): `#[scenario]` expands to the test alone.
+
 ## 0.6.4
 
 ### Added

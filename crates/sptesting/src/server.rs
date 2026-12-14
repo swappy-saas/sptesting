@@ -21,6 +21,7 @@
 //! databases of that hash, shared to record their use; plus a global lock so that only one
 //! cleanup runs at a time.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -203,6 +204,24 @@ impl Server {
         .bind(name)
         .fetch_one(conn)
         .await?)
+    }
+
+    /// Names, among `names`, of the databases that exist.
+    pub async fn existing(
+        &self,
+        conn: &mut PgConnection,
+        names: &[String],
+    ) -> Result<HashSet<String>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            r#"
+            -- sptesting:databases_exist
+            SELECT datname::text FROM pg_database WHERE datname = ANY($1)
+            "#,
+        )
+        .bind(names)
+        .fetch_all(conn)
+        .await?;
+        Ok(found.into_iter().collect())
     }
 
     /// Connections open on a database (0 if it does not exist).

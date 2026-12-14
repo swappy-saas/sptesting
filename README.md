@@ -895,13 +895,12 @@ Because names only depend on content, several checkouts of the same repository (
 worktrees, CI jobs on a shared server…) reuse each other's templates. Builds happen under an
 advisory lock per hash, so concurrent test processes never build the same template twice.
 
-Every `#[scenario]` registers its scenario when the test binary starts. The first test of a
-process builds the templates of all the registered scenarios and of their ancestors at once, not
-one test after the other: each template starts as soon as its parent is built, with at most
-`build_concurrency` builds in flight (default: the number of CPUs, at most 8). A registered
-scenario that cannot be built or does not exist only fails the tests that use it. Running a
-single test therefore also builds the templates of the other scenarios of its binary, the first
-time.
+A test builds the templates it needs, on demand: its scenario and its ancestors, those that do
+not exist yet. Running a single test builds nothing else. Tests of a process that need different
+templates build them at the same time, with at most `build_concurrency` builds in flight
+(default: the number of CPUs, at most 8); a template that several tests need is built once, and
+the others wait for it. A template that cannot be built (a scenario that does not map onto the
+schema, for instance) only fails the tests that depend on it.
 
 ## Locale of the test databases
 
@@ -950,8 +949,8 @@ ancestors and of its read copy. On the first test of a process, sptesting drops:
   and read copies, oldest first. A database with an open connection, or used less than `min_age`
   ago (default `"1h"`), is never dropped, so a template another process has just built is safe.
 
-The cleanup runs after the templates of the registered scenarios are built, so what has just
-been built is spared. `retention_days = N` is deprecated: it still works (as `retention = "Nd"`)
+The cleanup runs after the templates of the first scenario of the process are built, so what
+has just been built is spared. `retention_days = N` is deprecated: it still works (as `retention = "Nd"`)
 and logs a warning; setting both is an error. Every template is switched back from
 `IS_TEMPLATE` before it is dropped.
 

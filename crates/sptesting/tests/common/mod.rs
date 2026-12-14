@@ -157,3 +157,59 @@ pub async fn age_usage(database: &str, hours: i32) -> BoxResult<()> {
     meta.close().await?;
     Ok(())
 }
+
+/// Connection to `sptesting_meta`, where the build locks live (the database exists once a
+/// project has been used).
+pub async fn connect_meta() -> BoxResult<PgConnection> {
+    Ok(server_options()?
+        .database("sptesting_meta")
+        .connect()
+        .await?)
+}
+
+/// Key of the advisory lock that serializes the builds of the template of `hash`.
+fn build_lock_key(hash: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("sptesting hash {}", &hash[..20]).as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+/// Takes the build lock of `hash` on a new connection, as a process building that template
+/// would; closing the returned connection releases it.
+pub async fn hold_build_lock(hash: &str) -> BoxResult<PgConnection> {
+    let mut meta = connect_meta().await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(build_lock_key(hash))
+        .execute(&mut meta)
+        .await?;
+    Ok(meta)
+}
+
+/// Sessions of the server currently waiting to build under the lock of `hash` (the sessions that
+/// only record a use wait for the shared lock).
+pub async fn build_lock_waiters(hash: &str) -> BoxResult<i64> {
+    let mut meta = connect_meta().await?;
+    let waiters = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks \
+         WHERE locktype = 'advisory' AND NOT granted AND mode = 'ExclusiveLock' \
+           AND ((classid::bigint << 32) | objid::bigint) = $1",
+    )
+    .bind(build_lock_key(hash))
+    .fetch_one(&mut meta)
+    .await?;
+    meta.close().await?;
+    Ok(waiters)
+}
+
+/// Waits until `expected` sessions wait for the build lock of `hash`.
+pub async fn wait_for_build_lock_waiters(hash: &str, expected: i64) -> BoxResult<()> {
+    for _ in 0..500 {
+        if build_lock_waiters(hash).await? >= expected {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Err(format!("no {expected} session waits for the build lock of {hash}").into())
+}

@@ -773,68 +773,6 @@ async fn concurrent_touches_of_overlapping_sets_do_not_deadlock() -> TestResult 
     Ok(())
 }
 
-/// The first test to open a scenario builds the templates of every registered scenario, whether
-/// or not they are the ones the tests open.
-#[tokio::test]
-async fn registered_scenarios_are_prepared_at_once() -> TestResult {
-    let temp = tree()?;
-    let project = Arc::new(temp.open()?);
-    let all = ["t1", "t1/t2", "t1/t3", "t1/t2/t4"];
-    sptesting::__private::register_scenarios(&project, &all);
-
-    let first = project
-        .open_scenario("t1/t3", Access::ReadOnly, None)
-        .await?;
-    first.db().close().await;
-    for scenario in all {
-        assert!(
-            exists(&project.template_database(scenario)?).await?,
-            "{scenario} is built by the first open"
-        );
-    }
-    assert!(project.plan(&all).await?.is_up_to_date());
-
-    // Tests starting together on a cold project all get their scenario.
-    let other_temp = tree()?;
-    let other = Arc::new(other_temp.open()?);
-    sptesting::__private::register_scenarios(&other, &all);
-    let opened = join_all(all.map(|scenario| {
-        let other = other.clone();
-        async move { other.open_scenario(scenario, Access::ReadOnly, None).await }
-    }))
-    .await;
-    for scenario in opened {
-        scenario?.db().close().await;
-    }
-    project.purge().await?;
-    other.purge().await?;
-    Ok(())
-}
-
-/// A registered scenario that does not exist fails the test that uses it, with the usual error,
-/// and no other.
-#[tokio::test]
-async fn a_missing_registered_scenario_does_not_stop_the_others() -> TestResult {
-    let temp = tree()?;
-    let project = temp.open()?;
-    sptesting::__private::register_scenarios(&project, &["t1/t2", "ghost"]);
-
-    let scenario = project
-        .open_scenario("t1/t2", Access::ReadOnly, None)
-        .await?;
-    assert_eq!(count(scenario.db(), "members").await?, 2);
-    scenario.db().close().await;
-    let Err(error) = project.open_scenario("ghost", Access::ReadOnly, None).await else {
-        panic!("an unknown scenario must be rejected");
-    };
-    assert!(
-        matches!(error, ScenarioError::UnknownScenario { .. }),
-        "{error}"
-    );
-    project.purge().await?;
-    Ok(())
-}
-
 /// Moving a scenario without changing its content rebuilds nothing.
 #[tokio::test]
 async fn renaming_a_scenario_does_not_rebuild_it() -> TestResult {
