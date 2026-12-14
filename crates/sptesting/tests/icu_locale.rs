@@ -146,7 +146,7 @@ fn the_locale_changes_the_hash_of_every_template() -> TestResult {
 fn a_malformed_locale_is_refused_by_the_configuration() -> TestResult {
     let temp = TempProject::new(&[("library", LIBRARY)])?;
     temp.write_config("icu_locale = \"en_US.UTF-8\"\n")?;
-    let Err(error) = temp.open() else {
+    let Err(error) = Project::from_env(&temp.root) else {
         return Err("a malformed locale was accepted".into());
     };
     assert!(matches!(error, ScenarioError::InvalidSetting { key: "icu_locale", .. }));
