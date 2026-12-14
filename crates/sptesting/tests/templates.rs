@@ -13,7 +13,7 @@ use sptesting::__private::touch_templates;
 use sptesting::{Access, NodeStatus, SCHEMA_LABEL, ScenarioContext, ScenarioError};
 use sqlx::{AssertSqlSafe, Connection};
 
-use common::{BoxResult, TempProject, age_usage, connect_admin, exists, unique_tag};
+use common::{AGING, BoxResult, TempProject, age_usage, connect_admin, exists, unique_tag};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -355,19 +355,29 @@ async fn housekeeping_keeps_the_current_databases_of_another_project() -> TestRe
     Ok(())
 }
 
-/// Housekeeping removes the templates and read copies unused for more than `retention`, but not
-/// the ancestor of a recently opened scenario. A retention of 24 hours and ages below it: the
-/// housekeeping of the other tests, running at the same time on the same server, does not touch
-/// these databases.
+/// The scenario `t1/t3` as it is after a change: the templates built for the former content are
+/// stale.
+const T3_CHANGED: &str = r#"(import '../t1.jsonnet') + {
+  pg+: {
+    libraries+: { c: { name: 'C' } },
+  },
+}"#;
+
+/// Housekeeping removes the stale templates and read copies unused for more than `retention`,
+/// but not the ancestor of a recently opened scenario, nor the templates the project has today,
+/// opened or not. The tests that age databases take turns (`AGING`) and use a retention of 2 hours
+/// with ages of 3 hours: the housekeeping of the other tests, running at the same time on the same
+/// server with the default retention of 24 hours, does not touch these databases.
 #[tokio::test]
 async fn unused_databases_are_dropped_after_the_retention_but_not_the_ancestors_of_a_used_one()
 -> TestResult {
+    let _turn = AGING.lock().await;
     let temp = tree()?;
-    temp.write_config("retention = \"24h\"\n")?;
+    temp.write_config("retention = \"2h\"\n")?;
     let project = temp.open()?;
     assert_eq!(
         project.config().retention,
-        std::time::Duration::from_secs(86_400)
+        std::time::Duration::from_secs(7_200)
     );
     project.prepare(&["t1/t2/t4", "t1/t3"]).await?;
     let t3 = project
@@ -382,21 +392,64 @@ async fn unused_databases_are_dropped_after_the_retention_but_not_the_ancestors_
         project.template_database("t1/t2/t4")?,
     );
     for database in [&t1, &t2, &t3, &t3_copy] {
-        age_usage(database, 36).await?;
+        age_usage(database, 3).await?;
     }
-    age_usage(&t4, 12).await?;
+    age_usage(&t4, 3).await?;
 
-    // New process (new project): opening t2 dates t1 and t2 before its housekeeping.
+    // New process (new project) on the scenarios as they are now: `t1/t3` changed, so its
+    // templates are stale. Opening t2 dates t1 and t2 before the housekeeping.
+    temp.write_scenario("t1/t3", T3_CHANGED)?;
     let user = temp.open()?;
     let scenario = user.open_scenario("t1/t2", Access::Mutable, None).await?;
     scenario.db().close().await;
     user.drop_copy(scenario.database()).await?;
     assert!(exists(&t1).await?, "ancestor of a used scenario kept");
     assert!(exists(&t2).await?, "used scenario kept");
-    assert!(exists(&t4).await?, "used within the retention, kept");
-    assert!(!exists(&t3).await?, "unused template dropped");
-    assert!(!exists(&t3_copy).await?, "unused read copy dropped");
+    assert!(
+        exists(&t4).await?,
+        "current template of a scenario not opened yet, kept past the retention"
+    );
+    assert!(!exists(&t3).await?, "unused stale template dropped");
+    assert!(!exists(&t3_copy).await?, "unused stale read copy dropped");
     user.purge().await?;
+    Ok(())
+}
+
+/// The retention spares the current templates and read copies; the size cap does not.
+#[tokio::test]
+async fn the_size_cap_applies_to_current_databases_but_the_retention_does_not() -> TestResult {
+    let _turn = AGING.lock().await;
+    let temp = tree()?;
+    temp.write_config("retention = \"2h\"\n")?;
+    let project = temp.open()?;
+    let scenario = project
+        .open_scenario("t1/t3", Access::ReadOnly, None)
+        .await?;
+    scenario.db().close().await;
+    let (template, copy) = (
+        project.template_database("t1/t3")?,
+        scenario.database().to_owned(),
+    );
+    age_usage(&template, 3).await?;
+    age_usage(&copy, 3).await?;
+    project.remove_unused().await?;
+    assert!(
+        exists(&template).await?,
+        "current template kept by the retention"
+    );
+    assert!(
+        exists(&copy).await?,
+        "current read copy kept by the retention"
+    );
+
+    // Only databases idle for more than `min_age` can be dropped by the cap: the other tests'
+    // databases, younger than that, are out of its reach.
+    temp.write_config("retention = \"2h\"\nmax_cache_size = \"1KB\"\nmin_age = \"2h\"\n")?;
+    let capped = temp.open()?;
+    capped.remove_unused().await?;
+    assert!(!exists(&copy).await?, "the size cap drops the read copy");
+    assert!(!exists(&template).await?, "the size cap drops the template");
+    capped.purge().await?;
     Ok(())
 }
 
@@ -447,15 +500,20 @@ fn retention_settings_are_validated() -> TestResult {
 /// An expired database with an open connection is not removed, its idle sibling is.
 #[tokio::test]
 async fn an_expired_database_with_a_connection_is_kept() -> TestResult {
+    let _turn = AGING.lock().await;
     let temp = tree()?;
+    temp.write_config("retention = \"2h\"\n")?;
     let project = temp.open()?;
     let scenario = project
         .open_scenario("t1/t3", Access::ReadOnly, None)
         .await?;
     let copy = scenario.database().to_owned();
     let template = project.template_database("t1/t3")?;
-    age_usage(&copy, 36).await?;
-    age_usage(&template, 36).await?;
+    age_usage(&copy, 3).await?;
+    age_usage(&template, 3).await?;
+    // Stale databases: the scenario changed since they were built.
+    temp.write_scenario("t1/t3", T3_CHANGED)?;
+    let project = temp.open()?;
     project.remove_unused().await?;
     assert!(exists(&copy).await?, "connected read copy kept");
     assert!(!exists(&template).await?, "idle expired template dropped");
@@ -773,64 +831,51 @@ async fn concurrent_touches_of_overlapping_sets_do_not_deadlock() -> TestResult 
     Ok(())
 }
 
-/// The first test to open a scenario builds the templates of every registered scenario, whether
-/// or not they are the ones the tests open.
-#[tokio::test]
-async fn registered_scenarios_are_prepared_at_once() -> TestResult {
-    let temp = tree()?;
-    let project = Arc::new(temp.open()?);
-    let all = ["t1", "t1/t2", "t1/t3", "t1/t2/t4"];
-    sptesting::__private::register_scenarios(&project, &all);
-
-    let first = project
-        .open_scenario("t1/t3", Access::ReadOnly, None)
-        .await?;
-    first.db().close().await;
-    for scenario in all {
-        assert!(
-            exists(&project.template_database(scenario)?).await?,
-            "{scenario} is built by the first open"
-        );
+/// Drops the templates of scenarios as another process's cleanup would.
+async fn drop_databases(databases: &[String]) -> BoxResult<()> {
+    let mut admin = connect_admin().await?;
+    for database in databases {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER DATABASE \"{database}\" IS_TEMPLATE false"
+        )))
+        .execute(&mut admin)
+        .await
+        .ok();
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE \"{database}\"")))
+            .execute(&mut admin)
+            .await?;
     }
-    assert!(project.plan(&all).await?.is_up_to_date());
-
-    // Tests starting together on a cold project all get their scenario.
-    let other_temp = tree()?;
-    let other = Arc::new(other_temp.open()?);
-    sptesting::__private::register_scenarios(&other, &all);
-    let opened = join_all(all.map(|scenario| {
-        let other = other.clone();
-        async move { other.open_scenario(scenario, Access::ReadOnly, None).await }
-    }))
-    .await;
-    for scenario in opened {
-        scenario?.db().close().await;
-    }
-    project.purge().await?;
-    other.purge().await?;
+    admin.close().await?;
     Ok(())
 }
 
-/// A registered scenario that does not exist fails the test that uses it, with the usual error,
-/// and no other.
+/// A template dropped since the previous `prepare` of the process is built again by the next
+/// one, whichever template it is.
 #[tokio::test]
-async fn a_missing_registered_scenario_does_not_stop_the_others() -> TestResult {
+async fn prepare_rebuilds_the_templates_dropped_since_the_previous_call() -> TestResult {
     let temp = tree()?;
     let project = temp.open()?;
-    sptesting::__private::register_scenarios(&project, &["t1/t2", "ghost"]);
+    project.prepare(&["t1/t2"]).await?;
+    let (parent, child) = (
+        project.template_database("t1")?,
+        project.template_database("t1/t2")?,
+    );
 
+    drop_databases(std::slice::from_ref(&child)).await?;
+    assert!(!exists(&child).await?);
+    project.prepare(&["t1/t2"]).await?;
+    assert!(exists(&child).await?, "the dropped template is built again");
+
+    drop_databases(std::slice::from_ref(&parent)).await?;
+    let plan = project.prepare(&["t1/t2"]).await?;
+    assert!(!plan.is_up_to_date());
+    assert!(exists(&parent).await?, "the dropped parent is built again");
+    assert!(project.plan(&["t1/t2"]).await?.is_up_to_date());
     let scenario = project
         .open_scenario("t1/t2", Access::ReadOnly, None)
         .await?;
     assert_eq!(count(scenario.db(), "members").await?, 2);
     scenario.db().close().await;
-    let Err(error) = project.open_scenario("ghost", Access::ReadOnly, None).await else {
-        panic!("an unknown scenario must be rejected");
-    };
-    assert!(
-        matches!(error, ScenarioError::UnknownScenario { .. }),
-        "{error}"
-    );
     project.purge().await?;
     Ok(())
 }

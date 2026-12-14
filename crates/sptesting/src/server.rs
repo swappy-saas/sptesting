@@ -21,12 +21,14 @@
 //! databases of that hash, shared to record their use; plus a global lock so that only one
 //! cleanup runs at a time.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::{Result, ScenarioError};
 use crate::schema::quote_ident;
@@ -50,6 +52,25 @@ pub const ABANDONED_COPY_SECONDS: u64 = 3600;
 
 /// Key of the advisory lock that serializes the creation of the metadata tables.
 const META_SCHEMA_LOCK: i64 = 0x5350_5445_5354_4d53;
+
+/// How long a rename waits for the sessions of a database to exit, and the pauses between two
+/// checks (doubling from the first to the last).
+const SESSION_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_EXIT_FIRST_POLL: Duration = Duration::from_millis(1);
+const SESSION_EXIT_LAST_POLL: Duration = Duration::from_millis(8);
+
+/// `CREATE DATABASE` copies the files of its template and forces checkpoints: the throughput of
+/// the file system falls when many copies run together, so a process runs at most this many at a
+/// time (templates, read copies and `mut` copies alike).
+const MAX_CONCURRENT_COPIES: usize = 4;
+
+static COPY_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_COPIES);
+
+/// Waits for one of the copy slots; it is given back when the permit is dropped.
+async fn copy_slot() -> Option<SemaphorePermit<'static>> {
+    // The semaphore is never closed.
+    COPY_SLOTS.acquire().await.ok()
+}
 
 static COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -205,6 +226,24 @@ impl Server {
         .await?)
     }
 
+    /// Names, among `names`, of the databases that exist.
+    pub async fn existing(
+        &self,
+        conn: &mut PgConnection,
+        names: &[String],
+    ) -> Result<HashSet<String>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            r#"
+            -- sptesting:databases_exist
+            SELECT datname::text FROM pg_database WHERE datname = ANY($1)
+            "#,
+        )
+        .bind(names)
+        .fetch_all(conn)
+        .await?;
+        Ok(found.into_iter().collect())
+    }
+
     /// Connections open on a database (0 if it does not exist).
     pub async fn connections(&self, conn: &mut PgConnection, name: &str) -> Result<i64> {
         Ok(sqlx::query_scalar(
@@ -226,13 +265,16 @@ impl Server {
         template: &str,
         comment: &str,
     ) -> Result<()> {
-        sqlx::raw_sql(AssertSqlSafe(format!(
+        let slot = copy_slot().await;
+        let created = sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {} TEMPLATE {} STRATEGY {COPY_STRATEGY}",
             quote_ident(name),
             quote_ident(template)
         )))
         .execute(&mut *conn)
-        .await?;
+        .await;
+        drop(slot);
+        created?;
         sqlx::raw_sql(AssertSqlSafe(format!(
             "COMMENT ON DATABASE {} IS {}",
             quote_ident(name),
@@ -288,6 +330,7 @@ impl Server {
         sqlx::raw_sql("SET icu_validation_level = 'error'")
             .execute(&mut *conn)
             .await?;
+        let slot = copy_slot().await;
         let created = sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu \
              ICU_LOCALE {} LC_COLLATE 'C' LC_CTYPE 'C' STRATEGY {COPY_STRATEGY}",
@@ -296,6 +339,7 @@ impl Server {
         )))
         .execute(&mut *conn)
         .await;
+        drop(slot);
         sqlx::raw_sql("RESET icu_validation_level")
             .execute(&mut *conn)
             .await?;
@@ -445,12 +489,17 @@ impl Server {
         }
     }
 
+    /// Renames a database whose connections the caller has closed. The server refuses to rename
+    /// a database while a session is attached to it and rechecks every 100 ms: the backend of a
+    /// connection that was just closed may not have exited yet, so the rename starts once no
+    /// client session is left.
     pub async fn rename_database(
         &self,
         conn: &mut PgConnection,
         from: &str,
         to: &str,
     ) -> Result<()> {
+        self.wait_until_unused(conn, from).await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
             "ALTER DATABASE {} RENAME TO {}",
             quote_ident(from),
@@ -459,6 +508,35 @@ impl Server {
         .execute(conn)
         .await?;
         Ok(())
+    }
+
+    /// Waits, at most [`SESSION_EXIT_TIMEOUT`], until no client session is attached to a
+    /// database (the server cancels its own workers, autovacuum included, by itself). It is
+    /// still the server that decides whether the database is in use: a session that outlives the
+    /// delay is left to the statement that follows.
+    async fn wait_until_unused(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
+        let started = Instant::now();
+        let mut pause = SESSION_EXIT_FIRST_POLL;
+        while started.elapsed() < SESSION_EXIT_TIMEOUT
+            && self.client_sessions(conn, name).await? > 0
+        {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(SESSION_EXIT_LAST_POLL);
+        }
+        Ok(())
+    }
+
+    async fn client_sessions(&self, conn: &mut PgConnection, name: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            r#"
+            -- sptesting:client_sessions
+            SELECT count(*) FROM pg_stat_activity
+            WHERE datname = $1 AND backend_type = 'client backend'
+            "#,
+        )
+        .bind(name)
+        .fetch_one(conn)
+        .await?)
     }
 
     pub async fn mark_template(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
@@ -746,6 +824,91 @@ mod tests {
         conn.close().await?;
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(tables, 2);
+        Ok(())
+    }
+
+    /// `wait_until_unused` returns once the client sessions of the database are gone, and the
+    /// database can then be renamed.
+    #[tokio::test]
+    async fn waiting_for_a_database_ends_when_its_client_sessions_are_gone() -> Result<()> {
+        let url = crate::database_url()?;
+        let admin: PgConnectOptions = url
+            .parse()
+            .map_err(crate::error::ScenarioError::InvalidDatabaseUrl)?;
+        let server = Server::new(admin);
+        let from = format!("{PREFIX}rename_test_{}_from", std::process::id());
+        let to = format!("{PREFIX}rename_test_{}_to", std::process::id());
+        let mut conn = server.connect_admin().await?;
+        server.drop_database(&mut conn, &from).await?;
+        server.drop_database(&mut conn, &to).await?;
+        server
+            .create_database(&mut conn, &from, "template0", "rename test")
+            .await?;
+
+        let first = server.connect(&from).await?;
+        let second = server.connect(&from).await?;
+        assert_eq!(server.client_sessions(&mut conn, &from).await?, 2);
+        let leaving = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.close().await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            second.close().await
+        });
+        server.wait_until_unused(&mut conn, &from).await?;
+        assert_eq!(server.client_sessions(&mut conn, &from).await?, 0);
+        if let Ok(closed) = leaving.await {
+            closed?;
+        }
+
+        server.rename_database(&mut conn, &from, &to).await?;
+        assert!(server.exists(&mut conn, &to).await?);
+        server.drop_database(&mut conn, &to).await?;
+        conn.close().await?;
+        Ok(())
+    }
+
+    /// With every copy slot taken, a copy waits; it goes through as soon as a slot is free.
+    #[tokio::test]
+    async fn copies_wait_for_a_free_slot() -> Result<()> {
+        let url = crate::database_url()?;
+        let admin: PgConnectOptions = url
+            .parse()
+            .map_err(crate::error::ScenarioError::InvalidDatabaseUrl)?;
+        let server = Server::new(admin);
+        let name = format!("{PREFIX}copy_slot_test_{}", std::process::id());
+        let mut conn = server.connect_admin().await?;
+        server.drop_database(&mut conn, &name).await?;
+
+        let mut slots = Vec::new();
+        for _ in 0..MAX_CONCURRENT_COPIES {
+            slots.push(copy_slot().await);
+        }
+        let copy = {
+            let (server, name) = (server.clone(), name.clone());
+            tokio::spawn(async move {
+                let mut conn = server.connect_admin().await?;
+                let created = server
+                    .create_database(&mut conn, &name, "template0", "copy slot test")
+                    .await;
+                conn.close().await?;
+                created
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !copy.is_finished(),
+            "the copy waits while every slot is taken"
+        );
+        assert!(!server.exists(&mut conn, &name).await?);
+
+        slots.pop();
+        if let Ok(created) = copy.await {
+            created?;
+        }
+        assert!(server.exists(&mut conn, &name).await?);
+        drop(slots);
+        server.drop_database(&mut conn, &name).await?;
+        conn.close().await?;
         Ok(())
     }
 

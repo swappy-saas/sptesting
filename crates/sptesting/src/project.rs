@@ -6,10 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::NaiveDate;
+use futures::future::join_all;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, Executor as _, PgConnection, Row as _};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{OnceCell, Semaphore};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -23,7 +24,6 @@ use crate::graph::{ExistingTemplates, Plan, SCHEMA_LABEL, ScenarioGraph, Scenari
 use crate::jsonnet::{evaluate_file, evaluate_scenario};
 use crate::loader::{apply_diff, apply_schema};
 use crate::relations::Relations;
-use crate::scheduler::build_in_dependency_order;
 use crate::schema::{Schema, introspect};
 use crate::server::{
     DatabaseInfo, DatabaseKind, SET_READER_ROLE, Server, is_abandoned, is_concurrency_conflict,
@@ -103,12 +103,9 @@ pub struct Project {
     /// Fingerprint of the project path, carried by the comment of the databases it creates (plan
     /// labels, [`Project::databases`], [`Project::purge`]); database names do not depend on it.
     namespace: String,
-    /// Only one preparation at a time within the process (other processes are serialized by
-    /// the advisory locks of each hash).
-    preparing: Mutex<()>,
-    /// Scenarios announced by the tests of the binary (see [`Project::register_scenarios`]).
-    registered: std::sync::Mutex<BTreeSet<String>>,
-    registered_prepared: OnceCell<()>,
+    /// Builds in flight within the process (`build_concurrency`); other processes are
+    /// serialized by the advisory locks of each hash.
+    build_gate: Semaphore,
     cache: std::sync::Mutex<Cache>,
     housekeeping: OnceCell<()>,
     meta_ready: OnceCell<()>,
@@ -118,10 +115,13 @@ pub struct Project {
 struct Cache {
     schema: Option<Arc<Schema>>,
     relations: Option<Arc<Relations>>,
-    datasets: HashMap<String, Arc<Dataset>>,
+    datasets: HashMap<String, Arc<OnceCell<Arc<Dataset>>>>,
     stores: HashMap<String, Arc<Stores>>,
     prepared: HashSet<String>,
     readable: HashSet<String>,
+    /// Templates known to exist (or being built), by hash: one cell per template, initialized by
+    /// the first test that needs it while the others wait for it.
+    built: HashMap<String, Arc<OnceCell<()>>>,
 }
 
 impl Project {
@@ -141,10 +141,8 @@ impl Project {
             graph: ScenarioGraph::scan(&config)?,
             server: Server::new(admin),
             namespace,
+            build_gate: Semaphore::new(config.build_concurrency),
             config,
-            preparing: Mutex::new(()),
-            registered: std::sync::Mutex::new(BTreeSet::new()),
-            registered_prepared: OnceCell::new(),
             cache: std::sync::Mutex::new(Cache::default()),
             housekeeping: OnceCell::new(),
             meta_ready: OnceCell::new(),
@@ -204,79 +202,115 @@ impl Project {
         Plan::compute(&self.graph, scenarios, &existing)
     }
 
-    /// Announces scenarios that tests of this process are going to open: the first
-    /// [`Project::open_scenario`] builds the templates of all of them at once instead of one test
-    /// at a time. Names that are not scenarios of the project are ignored here; a test that opens
-    /// one gets the usual error.
-    pub(crate) fn register_scenarios<'a>(&self, scenarios: impl IntoIterator<Item = &'a str>) {
-        self.registered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(scenarios.into_iter().map(str::to_owned));
-    }
-
-    /// Builds, once per process, the templates of every registered scenario. A failure is only
-    /// logged: the scenario that caused it reports its own error when a test opens it, and the
-    /// other tests carry on.
-    async fn prepare_registered(&self) {
-        self.registered_prepared
-            .get_or_init(|| async {
-                let registered: Vec<String> = self
-                    .registered
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .iter()
-                    .filter(|scenario| self.graph.node(scenario).is_ok())
-                    .cloned()
-                    .collect();
-                if registered.is_empty() {
-                    return;
-                }
-                let scenarios: Vec<&str> = registered.iter().map(String::as_str).collect();
-                if let Err(error) = self.prepare(&scenarios).await {
-                    warn!(%error, "sptesting: cannot prepare every registered scenario");
-                }
-            })
-            .await;
-    }
-
     /// Builds the missing templates of the requested scenarios and their ancestors, each as
     /// soon as its parent is built (at most `build_concurrency` at a time), under the lock of
     /// its hash. Returns the executed plan.
     pub async fn prepare(&self, scenarios: &[&str]) -> Result<Plan> {
-        let _guard = self.preparing.lock().await;
         let mut admin = self.server.connect_admin().await?;
         let plan = self.plan_with(&mut admin, scenarios).await?;
+        admin.close().await?;
         if plan.is_up_to_date() && self.has_cached_schema().await? {
-            admin.close().await?;
             return Ok(plan);
         }
         info!("sptesting plan:\n{plan}");
+        // A template that was built (or adopted) earlier by this process may be gone since.
+        for scenario in scenarios {
+            self.forget_built(scenario);
+        }
         let closure = self.graph.closure(scenarios)?;
         // A build counts as a use of every template on the path: another process's cleanup
         // will not remove a parent that is being copied.
         self.touch(&self.template_usages(&closure)).await?;
-        self.ensure_root(&mut admin).await?;
-        let schema = self.schema().await?;
-        let databases = self.database_names(&mut admin).await?;
-        admin.close().await?;
-        build_in_dependency_order(
-            &self.graph,
-            &closure,
-            self.config.build_concurrency,
-            |node| {
-                let built = databases.contains(&self.server.template_name(&node.hash));
-                let schema = &schema;
-                async move {
-                    if built {
-                        return Ok(());
-                    }
-                    self.build_node(node, schema).await
-                }
-            },
+        for built in join_all(
+            scenarios
+                .iter()
+                .map(|scenario| self.ensure_templates(scenario)),
         )
-        .await?;
+        .await
+        {
+            built?;
+        }
         Ok(plan)
+    }
+
+    /// Makes sure the templates of a scenario and of its ancestors exist, building the missing
+    /// ones. Tests that need different templates build them at the same time; a template that
+    /// several of them need is built by one of them while the others wait for it. A failure is
+    /// reported to every caller that depends on the failing template (the next one tries again).
+    pub(crate) async fn ensure_templates(&self, scenario: &str) -> Result<()> {
+        let lineage = self.graph.lineage(scenario)?;
+        self.built_cell(self.graph.root_hash())
+            .get_or_try_init(|| self.ensure_root_template())
+            .await?;
+        self.adopt_existing(&lineage).await?;
+        for node in lineage {
+            self.built_cell(&node.hash)
+                .get_or_try_init(|| async {
+                    let schema = self.schema().await?;
+                    let _permit = self.build_gate.acquire().await.ok();
+                    self.build_node(node, &schema).await
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn built_cell(&self, hash: &str) -> Arc<OnceCell<()>> {
+        self.cache()
+            .built
+            .entry(hash.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Forgets that the templates of a scenario and of its ancestors were built: the next use
+    /// looks at the server again.
+    fn forget_built(&self, scenario: &str) {
+        let mut cache = self.cache();
+        cache.prepared.remove(scenario);
+        cache.readable.remove(scenario);
+        cache.built.remove(self.graph.root_hash());
+        if let Ok(lineage) = self.graph.lineage(scenario) {
+            for node in lineage {
+                cache.built.remove(&node.hash);
+            }
+        }
+    }
+
+    /// Marks as built the templates of `lineage` that already exist on the server, with one
+    /// query for all of them.
+    async fn adopt_existing(&self, lineage: &[&ScenarioNode]) -> Result<()> {
+        let unknown: Vec<(&ScenarioNode, Arc<OnceCell<()>>)> = lineage
+            .iter()
+            .map(|node| (*node, self.built_cell(&node.hash)))
+            .filter(|(_, cell)| !cell.initialized())
+            .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = unknown
+            .iter()
+            .map(|(node, _)| self.server.template_name(&node.hash))
+            .collect();
+        let mut admin = self.server.connect_admin().await?;
+        let existing = self.server.existing(&mut admin, &names).await;
+        admin.close().await?;
+        let existing = existing?;
+        for ((_, cell), name) in unknown.iter().zip(&names) {
+            if existing.contains(name) {
+                // Already set by a concurrent build of the same template: nothing to do.
+                let _ = cell.set(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The root template, under the lock of its hash unless it already exists.
+    async fn ensure_root_template(&self) -> Result<()> {
+        let mut admin = self.server.connect_admin().await?;
+        let ensured = self.ensure_root(&mut admin).await;
+        admin.close().await?;
+        ensured
     }
 
     /// Templates of a set of scenarios, root template included.
@@ -290,16 +324,6 @@ impl Project {
             )
             .map(|hash| (short(hash).to_owned(), Usage::Template))
             .collect()
-    }
-
-    async fn database_names(&self, admin: &mut PgConnection) -> Result<HashSet<String>> {
-        Ok(self
-            .server
-            .databases(admin)
-            .await?
-            .into_iter()
-            .map(|database| database.name)
-            .collect())
     }
 
     /// Records the use of databases in `last_used`, under the shared lock of each hash: a
@@ -355,6 +379,7 @@ impl Project {
         if self.server.exists(admin, &template).await? && self.has_cached_schema().await? {
             return Ok(());
         }
+        let _permit = self.build_gate.acquire().await.ok();
         let mut lock = self.connect_meta().await?;
         self.server.lock_hash(&mut lock, hash).await?;
         let built = if !self.server.exists(admin, &template).await? {
@@ -560,25 +585,32 @@ impl Project {
     }
 
     /// Rows of a scenario (evaluated once per process).
+    ///
+    /// Tests that need the same rows at the same time share one evaluation; an error is not
+    /// kept, the next call evaluates the scenario again.
     pub async fn dataset(&self, scenario: &str) -> Result<Arc<Dataset>> {
-        if let Some(dataset) = self.cache().datasets.get(scenario).cloned() {
-            return Ok(dataset);
-        }
         let node = self.graph.node(scenario)?;
-        let schema = self.schema().await?;
-        let relations = self.relations(&schema).await?;
-        let json = evaluate_scenario(&node.path)?.pg;
-        let dataset = Dataset::build(&schema, &relations, &json).map_err(|source| {
-            ScenarioError::Mapping {
-                scenario: scenario.to_owned(),
-                source: Box::new(source),
-            }
-        })?;
-        let dataset = Arc::new(dataset);
-        self.cache()
+        let cell = self
+            .cache()
             .datasets
-            .insert(scenario.to_owned(), dataset.clone());
-        Ok(dataset)
+            .entry(scenario.to_owned())
+            .or_default()
+            .clone();
+        let dataset = cell
+            .get_or_try_init(|| async {
+                let schema = self.schema().await?;
+                let relations = self.relations(&schema).await?;
+                let json = evaluate_scenario(&node.path)?.pg;
+                let dataset = Dataset::build(&schema, &relations, &json).map_err(|source| {
+                    ScenarioError::Mapping {
+                        scenario: scenario.to_owned(),
+                        source: Box::new(source),
+                    }
+                })?;
+                Ok::<_, ScenarioError>(Arc::new(dataset))
+            })
+            .await?;
+        Ok(dataset.clone())
     }
 
     /// Content of the `s3`, `redis`, `sftp` and `pennylane` namespaces of a scenario (evaluated
@@ -616,11 +648,7 @@ impl Project {
     ) -> Result<ScenarioContext> {
         match self.open_scenario_once(scenario, access, today).await {
             Err(ScenarioError::Database(error)) if is_missing_database(&error) => {
-                {
-                    let mut cache = self.cache();
-                    cache.prepared.remove(scenario);
-                    cache.readable.remove(scenario);
-                }
+                self.forget_built(scenario);
                 self.open_scenario_once(scenario, access, today).await
             }
             opened => opened,
@@ -640,10 +668,7 @@ impl Project {
             // before checking that they exist.
             let closure = self.graph.closure(&[scenario])?;
             self.touch(&self.template_usages(&closure)).await?;
-        }
-        if !already_prepared {
-            self.prepare_registered().await;
-            self.prepare(&[scenario]).await?;
+            self.ensure_templates(scenario).await?;
             self.cache().prepared.insert(scenario.to_owned());
         }
         // After the preparation: what was just built has just been used and is spared.
@@ -838,6 +863,14 @@ impl Project {
         }
         let older = |age: Option<i64>| age.is_some_and(|age| age > retention);
 
+        // Hashes of the current graph: its templates and read copies are what the tests of this
+        // binary are about to ask for, whether or not one of them has been opened yet.
+        let current: HashSet<String> = self
+            .graph
+            .hashes()
+            .iter()
+            .map(|hash| short(hash).to_owned())
+            .collect();
         let mut removed = Vec::new();
         for database in self.server.databases(admin).await? {
             let remove = match database.kind {
@@ -860,10 +893,11 @@ impl Project {
                         continue;
                     };
                     let key = (database.suffix.clone(), usage.as_str().to_owned());
-                    let expired = match ages.get(&key) {
-                        Some(age) => *age > retention,
-                        None => older(database.age_seconds),
-                    };
+                    let expired = !current.contains(&database.suffix)
+                        && match ages.get(&key) {
+                            Some(age) => *age > retention,
+                            None => older(database.age_seconds),
+                        };
                     if expired
                         && database.connections == 0
                         && self.server.try_lock_hash(meta, &database.suffix).await?

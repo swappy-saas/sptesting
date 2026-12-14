@@ -188,6 +188,20 @@ impl ScenarioGraph {
         Ok(result)
     }
 
+    /// A scenario and its ancestors, the farthest ancestor first.
+    pub fn lineage(&self, id: &str) -> Result<Vec<&ScenarioNode>> {
+        let mut lineage = vec![self.node(id)?];
+        while let Some(parent) = lineage
+            .last()
+            .and_then(|node| node.parent.as_deref())
+            .and_then(|parent| self.nodes.get(parent))
+        {
+            lineage.push(parent);
+        }
+        lineage.reverse();
+        Ok(lineage)
+    }
+
     /// Descendants (children, grandchildren…) of a scenario.
     pub fn descendants(&self, id: &str) -> BTreeSet<String> {
         let mut result = BTreeSet::new();
@@ -458,6 +472,22 @@ mod tests {
                 file("r", "{}"),
             ],
         )
+    }
+
+    #[test]
+    fn a_lineage_lists_the_ancestors_first() -> TestResult {
+        let graph = tree("{}")?;
+        let ids = |id: &str| -> Result<Vec<String>> {
+            Ok(graph
+                .lineage(id)?
+                .into_iter()
+                .map(|node| node.id.clone())
+                .collect())
+        };
+        assert_eq!(ids("t1/t2/t4")?, ["t1", "t1/t2", "t1/t2/t4"]);
+        assert_eq!(ids("r")?, ["r"]);
+        assert!(graph.lineage("ghost").is_err());
+        Ok(())
     }
 
     #[test]

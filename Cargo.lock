@@ -997,15 +997,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inventory"
-version = "0.3.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2131,13 +2122,12 @@ dependencies = [
 
 [[package]]
 name = "sptesting"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "flate2",
  "futures",
- "inventory",
  "jrsonnet-evaluator",
  "jrsonnet-gcmodule",
  "jrsonnet-interner",
@@ -2166,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "sptesting_macros"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "chrono",
  "proc-macro2",

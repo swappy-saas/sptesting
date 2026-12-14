@@ -28,6 +28,14 @@ jobs:
               exit 1
             fi
           done
+      - name: Check that sptesting requires exactly this version of sptesting_macros
+        run: |
+          requirement=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "sptesting") | .dependencies[] | select(.name == "sptesting_macros") | .req')
+          if [ "$requirement" != "=${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::sptesting requires sptesting_macros $requirement, expected =${GITHUB_REF_NAME#v}"
+            exit 1
+          fi
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
       - name: Publish sptesting_macros

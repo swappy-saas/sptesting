@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.5
+
+### Changed
+
+- **Templates are built on demand.** Opening a scenario builds its own template and those of its
+  ancestors that do not exist, instead of the templates of every scenario named by a
+  `#[scenario]` of the test binary: running one test of a large binary no longer builds the
+  templates of the other tests. Tests that need different templates build them at the same time
+  (at most `build_concurrency` in flight), a template needed by several tests is built once, and
+  a template that fails to build fails only the tests that depend on it. The hashes and names of
+  the databases, and the content of the templates, are unchanged.
+- The rename that publishes a template or a read copy waits for the session that loaded it to be
+  gone, instead of paying the 100 ms check interval of the server.
+
+- A process runs at most 4 `CREATE DATABASE` at a time (templates, read copies and `mut` copies):
+  the copy is limited by the file system, and its throughput falls when many run together.
+- Cleanup by retention spares the templates and read copies of the current graph of the
+  project; only the size cap applies to them.
+- `sptesting` requires exactly the same version of `sptesting_macros` (`=X.Y.Z`).
+
+### Fixed
+
+- `Project::prepare` rebuilds a template that was dropped since the previous call of the
+  process, instead of answering without building it.
+- The Jsonnet of a scenario is evaluated once per process even when several tests need it at the
+  same time.
+
+### Removed
+
+- The registration of scenarios when a test binary starts (`inventory` dependency, hidden
+  `__private` items): `#[scenario]` expands to the test alone.
+
 ## 0.6.4
 
 ### Added

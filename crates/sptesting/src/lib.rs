@@ -22,10 +22,10 @@
 //!   exception: when one of those columns is NOT NULL, the table is written with
 //!   `session_replication_role = replica` (its triggers and foreign key checks are suspended,
 //!   and its foreign keys are verified afterwards).
-//! - Every `#[scenario]` registers its scenario when the binary starts: the first test of a
-//!   process builds the templates of all the registered scenarios and their ancestors at once
-//!   (each as soon as its parent is built, at most `build_concurrency` at a time), instead of
-//!   one test after the other.
+//! - A test builds, on demand, the templates of its scenario and of its ancestors that do not
+//!   exist yet (each one once per process, parent before child). Tests of a process that need
+//!   different templates build them at the same time, at most `build_concurrency` builds in
+//!   flight; a template needed by several tests is built once and the others wait for it.
 //! - Running the tests: `cargo test -p <crate>` (embedded server), or e.g.
 //!   `DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test -p <crate>`.
 //! - A scenario evaluates to an object whose only keys are the namespaces `pg` (tables and
@@ -53,7 +53,8 @@
 //! - Cleanup by last use: every opening of a scenario and every build records, in
 //!   `sptesting_meta.last_used`, the use of the template of the scenario and of all its ancestors (and
 //!   of its read copy). On the first test of a process, templates and read copies unused for
-//!   `retention` are dropped, as well as interrupted builds and abandoned `mut` copies; then, while
+//!   `retention` are dropped (except those of the current scenarios of the project, which its tests are
+//!   about to ask for), as well as interrupted builds and abandoned `mut` copies; then, while
 //!   the managed databases take more than `max_cache_size`, the least recently used ones are
 //!   dropped (never one with a connection, nor one used less than `min_age` ago).
 //!   A database missing from the current graph is never dropped for that reason alone: another
@@ -80,7 +81,6 @@ mod push;
 mod relations;
 mod resp;
 mod s3;
-mod scheduler;
 mod schema;
 mod server;
 mod sftp;
@@ -120,20 +120,12 @@ pub mod __private {
     use crate::error::ScenarioError;
     use crate::project::{Project, Usage};
 
-    pub use {inventory, tokio};
+    pub use tokio;
 
-    /// A scenario named by a `#[scenario]` test, registered when the binary starts.
-    pub struct RegisteredScenario {
-        pub manifest_dir: &'static str,
-        pub scenario: &'static str,
-    }
-
-    inventory::collect!(RegisteredScenario);
-
-    /// Announces `scenarios` to `project` as the registered ones (integration tests of the
-    /// preparation of all the scenarios at once).
-    pub fn register_scenarios(project: &Project, scenarios: &[&str]) {
-        project.register_scenarios(scenarios.iter().copied());
+    /// Builds the templates of a scenario and of its ancestors without recording their use
+    /// (integration tests of the concurrent builds).
+    pub async fn build_templates(project: &Project, scenario: &str) -> crate::Result<()> {
+        project.ensure_templates(scenario).await
     }
 
     /// Records the use of the templates with these hashes in `last_used` (integration tests of
@@ -169,11 +161,6 @@ pub mod __private {
             Ok(project) => Arc::new(project),
             Err(error) => panic!("sptesting: {error}"),
         };
-        project.register_scenarios(
-            inventory::iter::<RegisteredScenario>()
-                .filter(|registered| registered.manifest_dir == manifest_dir)
-                .map(|registered| registered.scenario),
-        );
         projects.insert(key, project.clone());
         project
     }
