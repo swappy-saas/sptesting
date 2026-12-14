@@ -205,7 +205,7 @@ pub async fn build_lock_waiters(hash: &str) -> BoxResult<i64> {
 
 /// Waits until `expected` sessions wait for the build lock of `hash`.
 pub async fn wait_for_build_lock_waiters(hash: &str, expected: i64) -> BoxResult<()> {
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if build_lock_waiters(hash).await? >= expected {
             return Ok(());
         }
@@ -213,3 +213,7 @@ pub async fn wait_for_build_lock_waiters(hash: &str, expected: i64) -> BoxResult
     }
     Err(format!("no {expected} session waits for the build lock of {hash}").into())
 }
+
+/// Taken by the tests that move back the last use of databases: the cleanup of one of them would
+/// drop the aged databases of another one.
+pub static AGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -942,7 +942,9 @@ Every use of a scenario records the last use of its template, of the templates o
 ancestors and of its read copy. On the first test of a process, sptesting drops:
 
 - templates and read copies unused for more than `retention` (default `"24h"`; units `s`, `m`,
-  `h`, `d`);
+  `h`, `d`), except those of the scenarios the project has today (their hashes are in its
+  graph): the tests of the binary that have not run yet are about to ask for them, and only the
+  size cap below applies to them;
 - interrupted builds and abandoned `mut` copies;
 - then, while all the sptesting databases of the server take more than `max_cache_size` (default
   `"4GB"`; units `B`, `KB`, `MB`, `GB`, `TB`, powers of 1024), the least recently used templates

@@ -115,7 +115,7 @@ pub struct Project {
 struct Cache {
     schema: Option<Arc<Schema>>,
     relations: Option<Arc<Relations>>,
-    datasets: HashMap<String, Arc<Dataset>>,
+    datasets: HashMap<String, Arc<OnceCell<Arc<Dataset>>>>,
     stores: HashMap<String, Arc<Stores>>,
     prepared: HashSet<String>,
     readable: HashSet<String>,
@@ -213,6 +213,10 @@ impl Project {
             return Ok(plan);
         }
         info!("sptesting plan:\n{plan}");
+        // A template that was built (or adopted) earlier by this process may be gone since.
+        for scenario in scenarios {
+            self.forget_built(scenario);
+        }
         let closure = self.graph.closure(scenarios)?;
         // A build counts as a use of every template on the path: another process's cleanup
         // will not remove a parent that is being copied.
@@ -581,25 +585,32 @@ impl Project {
     }
 
     /// Rows of a scenario (evaluated once per process).
+    ///
+    /// Tests that need the same rows at the same time share one evaluation; an error is not
+    /// kept, the next call evaluates the scenario again.
     pub async fn dataset(&self, scenario: &str) -> Result<Arc<Dataset>> {
-        if let Some(dataset) = self.cache().datasets.get(scenario).cloned() {
-            return Ok(dataset);
-        }
         let node = self.graph.node(scenario)?;
-        let schema = self.schema().await?;
-        let relations = self.relations(&schema).await?;
-        let json = evaluate_scenario(&node.path)?.pg;
-        let dataset = Dataset::build(&schema, &relations, &json).map_err(|source| {
-            ScenarioError::Mapping {
-                scenario: scenario.to_owned(),
-                source: Box::new(source),
-            }
-        })?;
-        let dataset = Arc::new(dataset);
-        self.cache()
+        let cell = self
+            .cache()
             .datasets
-            .insert(scenario.to_owned(), dataset.clone());
-        Ok(dataset)
+            .entry(scenario.to_owned())
+            .or_default()
+            .clone();
+        let dataset = cell
+            .get_or_try_init(|| async {
+                let schema = self.schema().await?;
+                let relations = self.relations(&schema).await?;
+                let json = evaluate_scenario(&node.path)?.pg;
+                let dataset = Dataset::build(&schema, &relations, &json).map_err(|source| {
+                    ScenarioError::Mapping {
+                        scenario: scenario.to_owned(),
+                        source: Box::new(source),
+                    }
+                })?;
+                Ok::<_, ScenarioError>(Arc::new(dataset))
+            })
+            .await?;
+        Ok(dataset.clone())
     }
 
     /// Content of the `s3`, `redis`, `sftp` and `pennylane` namespaces of a scenario (evaluated
@@ -852,6 +863,14 @@ impl Project {
         }
         let older = |age: Option<i64>| age.is_some_and(|age| age > retention);
 
+        // Hashes of the current graph: its templates and read copies are what the tests of this
+        // binary are about to ask for, whether or not one of them has been opened yet.
+        let current: HashSet<String> = self
+            .graph
+            .hashes()
+            .iter()
+            .map(|hash| short(hash).to_owned())
+            .collect();
         let mut removed = Vec::new();
         for database in self.server.databases(admin).await? {
             let remove = match database.kind {
@@ -874,10 +893,11 @@ impl Project {
                         continue;
                     };
                     let key = (database.suffix.clone(), usage.as_str().to_owned());
-                    let expired = match ages.get(&key) {
-                        Some(age) => *age > retention,
-                        None => older(database.age_seconds),
-                    };
+                    let expired = !current.contains(&database.suffix)
+                        && match ages.get(&key) {
+                            Some(age) => *age > retention,
+                            None => older(database.age_seconds),
+                        };
                     if expired
                         && database.connections == 0
                         && self.server.try_lock_hash(meta, &database.suffix).await?

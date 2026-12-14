@@ -14,6 +14,17 @@
 - The rename that publishes a template or a read copy waits for the session that loaded it to be
   gone, instead of paying the 100 ms check interval of the server.
 
+- Cleanup by retention spares the templates and read copies of the current graph of the
+  project; only the size cap applies to them.
+- `sptesting` requires exactly the same version of `sptesting_macros` (`=X.Y.Z`).
+
+### Fixed
+
+- `Project::prepare` rebuilds a template that was dropped since the previous call of the
+  process, instead of answering without building it.
+- The Jsonnet of a scenario is evaluated once per process even when several tests need it at the
+  same time.
+
 ### Removed
 
 - The registration of scenarios when a test binary starts (`inventory` dependency, hidden

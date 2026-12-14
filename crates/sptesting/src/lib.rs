@@ -53,7 +53,8 @@
 //! - Cleanup by last use: every opening of a scenario and every build records, in
 //!   `sptesting_meta.last_used`, the use of the template of the scenario and of all its ancestors (and
 //!   of its read copy). On the first test of a process, templates and read copies unused for
-//!   `retention` are dropped, as well as interrupted builds and abandoned `mut` copies; then, while
+//!   `retention` are dropped (except those of the current scenarios of the project, which its tests are
+//!   about to ask for), as well as interrupted builds and abandoned `mut` copies; then, while
 //!   the managed databases take more than `max_cache_size`, the least recently used ones are
 //!   dropped (never one with a connection, nor one used less than `min_age` ago).
 //!   A database missing from the current graph is never dropped for that reason alone: another

@@ -808,9 +808,10 @@ mod tests {
         Ok(())
     }
 
-    /// A rename started while a client is still connected goes through once that client leaves.
+    /// `wait_until_unused` returns once the client sessions of the database are gone, and the
+    /// database can then be renamed.
     #[tokio::test]
-    async fn a_rename_waits_for_the_client_sessions_to_leave() -> Result<()> {
+    async fn waiting_for_a_database_ends_when_its_client_sessions_are_gone() -> Result<()> {
         let url = crate::database_url()?;
         let admin: PgConnectOptions = url
             .parse()
@@ -825,18 +826,22 @@ mod tests {
             .create_database(&mut conn, &from, "template0", "rename test")
             .await?;
 
-        let session = server.connect(&from).await?;
-        assert_eq!(server.client_sessions(&mut conn, &from).await?, 1);
+        let first = server.connect(&from).await?;
+        let second = server.connect(&from).await?;
+        assert_eq!(server.client_sessions(&mut conn, &from).await?, 2);
         let leaving = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            session.close().await
+            first.close().await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            second.close().await
         });
-        server.rename_database(&mut conn, &from, &to).await?;
+        server.wait_until_unused(&mut conn, &from).await?;
+        assert_eq!(server.client_sessions(&mut conn, &from).await?, 0);
         if let Ok(closed) = leaving.await {
             closed?;
         }
 
-        assert!(!server.exists(&mut conn, &from).await?);
+        server.rename_database(&mut conn, &from, &to).await?;
         assert!(server.exists(&mut conn, &to).await?);
         server.drop_database(&mut conn, &to).await?;
         conn.close().await?;

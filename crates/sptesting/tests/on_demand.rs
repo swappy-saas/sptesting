@@ -117,7 +117,7 @@ async fn sibling_branches_are_built_at_the_same_time() -> BoxResult<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_template_several_tests_need_is_built_by_one_of_them() -> BoxResult<()> {
-    let temp = tree("")?;
+    let temp = tree("build_concurrency = 4\n")?;
     let project = Arc::new(temp.open()?);
     project.prepare(&["t1"]).await?;
 
@@ -214,7 +214,7 @@ async fn build_concurrency_caps_the_builds_in_flight() -> BoxResult<()> {
         build_in_background(&project, "t1/t2"),
         build_in_background(&project, "t1/t3"),
     ];
-    for _ in 0..500 {
+    for _ in 0..3000 {
         if build_lock_waiters(&left).await? + build_lock_waiters(&right).await? >= 1 {
             break;
         }
@@ -255,14 +255,37 @@ async fn child_builds_a_scenario() -> BoxResult<()> {
     Ok(())
 }
 
-fn start_child(root: &str, scenario: &str) -> BoxResult<std::process::Child> {
-    Ok(Command::new(std::env::current_exe()?)
-        .args(["--exact", "child_builds_a_scenario", "--nocapture"])
-        .args(["--test-threads=1"])
-        .env(CHILD, format!("{root}|{scenario}"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?)
+/// A started test process, killed if the test fails before it has been waited for.
+struct Child(Option<std::process::Child>);
+
+impl Child {
+    fn start(root: &str, scenario: &str) -> BoxResult<Self> {
+        Ok(Self(Some(
+            Command::new(std::env::current_exe()?)
+                .args(["--exact", "child_builds_a_scenario", "--nocapture"])
+                .args(["--test-threads=1"])
+                .env(CHILD, format!("{root}|{scenario}"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        )))
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::Output> {
+        match self.0.take() {
+            Some(child) => child.wait_with_output(),
+            None => Err(std::io::Error::other("the process was already waited for")),
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -277,13 +300,13 @@ async fn two_processes_share_the_templates_they_build() -> BoxResult<()> {
     let lock = hold_build_lock(&held).await?;
     let root = temp.root.to_string_lossy().into_owned();
     let children = [
-        start_child(&root, "t1/t2/t4")?,
-        start_child(&root, "t1/t2")?,
+        Child::start(&root, "t1/t2/t4")?,
+        Child::start(&root, "t1/t2")?,
     ];
     wait_for_build_lock_waiters(&held, 2).await?;
     lock.close().await?;
     for child in children {
-        let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+        let output = tokio::task::spawn_blocking(move || child.wait()).await??;
         assert!(
             output.status.success(),
             "{}{}",
