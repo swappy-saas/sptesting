@@ -18,8 +18,9 @@ SptestingLibrary openLibrary() {
 }
 
 /// Project of the example: the tests run from `bindings/dart`.
-String exampleRoot() =>
-    Directory.current.parent.parent.uri.resolve('examples/ffi_library').toFilePath();
+String exampleRoot() => Directory.current.parent.parent.uri
+    .resolve('examples/ffi_library')
+    .toFilePath();
 
 const base = 'http://localhost';
 
@@ -93,23 +94,31 @@ void main() {
     session.close();
   });
 
-  test('binary bodies travel unchanged and repeated headers are joined', () async {
-    final client = SptestingHttpClient(open());
-    final binary = Uint8List.fromList(List.generate(256, (index) => index));
-    final response = await client.post(Uri.parse('$base/echo'), body: binary);
-    expect(response.bodyBytes, binary);
-    expect(response.headers['x-twice'], 'one, two');
-  });
+  test(
+    'binary bodies travel unchanged and repeated headers are joined',
+    () async {
+      final client = SptestingHttpClient(open());
+      final binary = Uint8List.fromList(List.generate(256, (index) => index));
+      final response = await client.post(Uri.parse('$base/echo'), body: binary);
+      expect(response.bodyBytes, binary);
+      expect(response.headers['x-twice'], 'one, two');
+    },
+  );
 
   test('a multipart request goes through', () async {
     final client = SptestingHttpClient(open());
     final bytes = List.generate(64, (index) => 255 - index);
     final request = http.MultipartRequest('POST', Uri.parse('$base/echo'))
       ..fields['title'] = 'Earthsea'
-      ..files.add(http.MultipartFile.fromBytes('cover', bytes, filename: 'cover.bin'));
+      ..files.add(
+        http.MultipartFile.fromBytes('cover', bytes, filename: 'cover.bin'),
+      );
     final response = await http.Response.fromStream(await client.send(request));
     expect(response.statusCode, 200);
-    expect(response.headers['content-type'], startsWith('multipart/form-data; boundary='));
+    expect(
+      response.headers['content-type'],
+      startsWith('multipart/form-data; boundary='),
+    );
     final echoed = latin1.decode(response.bodyBytes);
     expect(echoed, contains('name="title"'));
     expect(echoed, contains('Earthsea'));
@@ -117,13 +126,16 @@ void main() {
     expect(echoed, contains(latin1.decode(bytes)));
   });
 
-  test('the low level request returns the status, the headers and the body', () {
-    final session = open();
-    final response = session.request('GET', '/members');
-    expect(response.status, 200);
-    expect(response.headers['content-type'], 'application/json');
-    expect(jsonDecode(utf8.decode(response.body)), ['Claire', 'Alice']);
-  });
+  test(
+    'the low level request returns the status, the headers and the body',
+    () {
+      final session = open();
+      final response = session.request('GET', '/members');
+      expect(response.status, 200);
+      expect(response.headers['content-type'], 'application/json');
+      expect(jsonDecode(utf8.decode(response.body)), ['Claire', 'Alice']);
+    },
+  );
 
   test('sessions do not see each other', () async {
     final north = open();
@@ -135,8 +147,12 @@ void main() {
       headers: bearer(north.login('@pg.members.alice')),
       body: jsonEncode({'first_name': 'North'}),
     );
-    final northMembers = jsonDecode((await northClient.get(Uri.parse('$base/members'))).body);
-    final southMembers = jsonDecode((await southClient.get(Uri.parse('$base/members'))).body);
+    final northMembers = jsonDecode(
+      (await northClient.get(Uri.parse('$base/members'))).body,
+    );
+    final southMembers = jsonDecode(
+      (await southClient.get(Uri.parse('$base/members'))).body,
+    );
     expect(northMembers, ['Claire', 'Alice', 'North']);
     expect(southMembers, ['Claire', 'Alice']);
     expect(north.outbox().mail, hasLength(1));
@@ -150,14 +166,27 @@ void main() {
   group('errors', () {
     test('an unknown scenario', () {
       expect(
-        () => SptestingSession.open(library, root: exampleRoot(), scenario: 'library/nowhere'),
-        throwsA(isA<SptestingException>().having((e) => e.message, 'message', isNotEmpty)),
+        () => SptestingSession.open(
+          library,
+          root: exampleRoot(),
+          scenario: 'library/nowhere',
+        ),
+        throwsA(
+          isA<SptestingException>().having(
+            (e) => e.message,
+            'message',
+            isNotEmpty,
+          ),
+        ),
       );
     });
 
     test('an unknown reference', () {
       final session = open();
-      expect(() => session.login('@pg.members.nobody'), throwsA(isA<SptestingException>()));
+      expect(
+        () => session.login('@pg.members.nobody'),
+        throwsA(isA<SptestingException>()),
+      );
     });
 
     test('a request that cannot be built', () {
@@ -165,7 +194,11 @@ void main() {
       expect(
         () => session.request('NOT A METHOD', '/members'),
         throwsA(
-          isA<SptestingException>().having((e) => e.message, 'message', startsWith('invalid request')),
+          isA<SptestingException>().having(
+            (e) => e.message,
+            'message',
+            startsWith('invalid request'),
+          ),
         ),
       );
     });
@@ -175,12 +208,19 @@ void main() {
       final client = SptestingHttpClient(session);
       session.close();
       session.close();
-      expect(() => session.login('@pg.members.alice'), throwsA(isA<SptestingException>()));
+      expect(
+        () => session.login('@pg.members.alice'),
+        throwsA(isA<SptestingException>()),
+      );
       expect(session.outbox, throwsA(isA<SptestingException>()));
       expect(
         () => client.get(Uri.parse('$base/members')),
         throwsA(
-          isA<SptestingException>().having((e) => e.message, 'message', contains('is closed')),
+          isA<SptestingException>().having(
+            (e) => e.message,
+            'message',
+            contains('is closed'),
+          ),
         ),
       );
     });

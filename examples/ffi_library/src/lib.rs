@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use sptesting::ffi::bytes::Bytes;
 use sptesting::ffi::http::{Method, Request, Response, StatusCode};
 use sptesting::ffi::{BoxError, FfiApp};
-use sptesting::{Mail, Mailbox, PushMessage, PushOutbox, ScenarioContext, SlackMessage, SlackOutbox};
+use sptesting::{
+    Mail, Mailbox, PushMessage, PushOutbox, ScenarioContext, SlackMessage, SlackOutbox,
+};
 use sqlx::PgPool;
 
 struct LibraryApp {

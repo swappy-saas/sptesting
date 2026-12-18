@@ -43,7 +43,11 @@ class SptestingSession {
     required String scenario,
     DateTime? today,
   }) {
-    final id = library.open(root, scenario, today == null ? null : _date(today));
+    final id = library.open(
+      root,
+      scenario,
+      today == null ? null : _date(today),
+    );
     return SptestingSession._(library, id);
   }
 
