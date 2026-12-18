@@ -1,0 +1,45 @@
+name: Dart bindings
+
+on:
+  pull_request:
+    paths:
+      - "bindings/dart/**"
+      - "examples/ffi_library/**"
+      - "crates/sptesting/src/ffi.rs"
+      - ".github/workflows/bindings-dart.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dart:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/dart
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the example library
+        run: cargo build -p ffi_library
+        working-directory: .
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub get
+      - run: dart format --output=none --set-exit-if-changed .
+      - run: dart analyze --fatal-infos
+      - name: Test
+        run: dart test
+        env:
+          SPTESTING_EXAMPLE_LIB: ${{ github.workspace }}/target/debug/libffi_library.so
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: dart pub publish --dry-run

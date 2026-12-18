@@ -1,0 +1,23 @@
+name: sptesting
+description: >-
+  Dart and Flutter bindings for the sptesting native bridge: drive an in-memory Rust HTTP
+  application on a real Postgres scenario from Dart tests.
+version: 0.1.0
+repository: https://github.com/swappy-saas/sptesting
+issue_tracker: https://github.com/swappy-saas/sptesting/issues
+topics:
+  - testing
+  - ffi
+  - postgres
+  - http
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  ffi: ^2.1.0
+  http: ^1.2.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
