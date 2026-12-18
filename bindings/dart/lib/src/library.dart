@@ -5,10 +5,16 @@ import 'package:ffi/ffi.dart';
 
 import 'exception.dart';
 
-typedef _OpenNative =
-    Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
-typedef _OpenDart =
-    Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _OpenNative = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
+typedef _OpenDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
 typedef _SessionStringNative = Pointer<Utf8> Function(Uint64, Pointer<Utf8>);
 typedef _SessionStringDart = Pointer<Utf8> Function(int, Pointer<Utf8>);
 typedef _SessionNative = Pointer<Utf8> Function(Uint64);
