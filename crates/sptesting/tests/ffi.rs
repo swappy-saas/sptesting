@@ -88,6 +88,9 @@ impl FfiApp for LibraryApp {
         if ctx.try_redis_url("refusing").is_ok() {
             return Err(format!("the library is closed ({})", ctx.database()).into());
         }
+        if ctx.try_redis_url("panicking").is_ok() {
+            panic!("the shelf fell ({})", ctx.database());
+        }
         Ok(Self {
             pool: ctx.db().clone(),
             push: ctx.push().clone(),
@@ -516,6 +519,19 @@ fn a_failing_build_leaves_nothing_behind() -> TestResult {
     assert!(message.starts_with("the library is closed ("), "{failed}");
     let database = message
         .trim_start_matches("the library is closed (")
+        .trim_end_matches(')');
+    assert!(database.starts_with("sptesting_"), "{failed}");
+    assert!(!database_exists(database)?);
+    Ok(())
+}
+
+#[test]
+fn a_panicking_build_leaves_nothing_behind() -> TestResult {
+    let failed = open("library/panicking", None)?;
+    let message = error_of(&failed);
+    assert!(message.starts_with("panic: the shelf fell ("), "{failed}");
+    let database = message
+        .trim_start_matches("panic: the shelf fell (")
         .trim_end_matches(')');
     assert!(database.starts_with("sptesting_"), "{failed}");
     assert!(!database_exists(database)?);

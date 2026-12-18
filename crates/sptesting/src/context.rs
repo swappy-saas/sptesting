@@ -336,7 +336,7 @@ impl Project {
     /// does at the end of a test: a `mut` copy is dropped and the Redis databases of the
     /// scenario are emptied and returned to the server.
     ///
-    /// Both steps are always attempted; the first error is returned.
+    /// Both steps are always attempted and each failure is logged; the first error is returned.
     pub async fn close_scenario(&self, ctx: ScenarioContext) -> Result<()> {
         ctx.pool.close().await;
         self.release(ctx.access, &ctx.database, ctx.redis.as_ref())
@@ -354,10 +354,16 @@ impl Project {
             Access::Mutable => self.drop_copy(database).await,
             Access::ReadOnly => Ok(()),
         };
+        if let Err(error) = &dropped {
+            warn!(%database, %error, "sptesting: cannot drop the test database");
+        }
         let emptied = match redis {
             Some(redis) => valkey::release(redis).await,
             None => Ok(()),
         };
+        if let Err(error) = &emptied {
+            warn!(%error, "sptesting: cannot empty the Redis databases of the test");
+        }
         dropped.and(emptied)
     }
 
@@ -385,9 +391,8 @@ impl Project {
             Ok(outcome) => outcome.into_failure().err().map(Failure::Error),
             Err(payload) => Some(Failure::Panic(payload)),
         };
-        if let Err(error) = self.release(access, &database, redis.as_ref()).await {
-            warn!(%error, "sptesting: cannot release the resources of the test");
-        }
+        // `release` logs each failure.
+        let _ = self.release(access, &database, redis.as_ref()).await;
         let Some(failure) = failure else {
             return;
         };

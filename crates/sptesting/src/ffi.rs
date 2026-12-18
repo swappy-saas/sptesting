@@ -73,6 +73,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::NaiveDate;
+use futures::FutureExt;
 pub use {bytes, http};
 
 use bytes::Bytes;
@@ -278,14 +279,20 @@ impl<A: FfiApp> State<A> {
         let ctx = project
             .open_scenario(scenario, Access::Mutable, today)
             .await?;
-        let app = match A::build(&ctx).await {
-            Ok(app) => app,
-            Err(error) => {
-                // The error of the build is the one reported.
-                let _ = project.close_scenario(ctx).await;
-                return Err(FfiError::Application(error.to_string()));
-            }
+        let built = AssertUnwindSafe(async { A::build(&ctx).await })
+            .catch_unwind()
+            .await;
+        let failure = match built {
+            Ok(Ok(app)) => return Ok(self.register(project, app, ctx)),
+            Ok(Err(error)) => FfiError::Application(error.to_string()),
+            Err(payload) => FfiError::Panic(panic_message(payload.as_ref())),
         };
+        // The failure of the build is the one reported.
+        let _ = project.close_scenario(ctx).await;
+        Err(failure)
+    }
+
+    fn register(&self, project: Arc<Project>, app: A, ctx: ScenarioContext) -> u64 {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let session = Session {
             project,
@@ -296,7 +303,7 @@ impl<A: FfiApp> State<A> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::new(session));
-        Ok(id)
+        id
     }
 
     async fn login(&self, session_id: u64, reference: &str) -> Result<String, FfiError> {
