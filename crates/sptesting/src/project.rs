@@ -635,7 +635,7 @@ impl Project {
     /// Opens a scenario for a test: a shared read-only copy, or a dedicated `mut` copy (to be
     /// removed with [`Project::drop_copy`]), fresh in-memory stores and mocks and, when the scenario
     /// has Redis databases, logical databases of the Valkey server of the process (emptied by
-    /// [`Project::run`]). The first call in the process runs the cleanup
+    /// [`Project::run`]). Outside `run`, [`Project::close_scenario`] does that cleanup. The first call in the process runs the cleanup
     /// ([`Project::remove_unused`]).
     ///
     /// A template or a read copy removed by another process's cleanup since this process

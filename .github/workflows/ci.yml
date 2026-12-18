@@ -35,9 +35,9 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
           # The embedded Postgres test looks its binaries up through the GitHub API.

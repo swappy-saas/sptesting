@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- **`Project::close_scenario(ctx)`**: closes a context opened with `Project::open_scenario`
+  with the cleanup `Project::run` does at the end of a test (drops a `mut` copy, empties and
+  returns the Redis databases). `run` uses it.
+- **`ffi` cargo feature** (off by default): `sptesting::ffi`, a native bridge that lets tests in
+  another language (Dart through `dart:ffi`, Node…) call an in-memory Rust HTTP application on a
+  scenario. The application implements `ffi::FfiApp` (`build`, `handle`, `login`) and
+  `sptesting::export_ffi!` generates the `extern "C"` functions of a `cdylib`
+  (`sptesting_open`, `sptesting_login`, `sptesting_request`, `sptesting_outbox`,
+  `sptesting_close`, `sptesting_free`), synchronous, JSON in and out, safe to call from several
+  threads. See "Native bridge for other languages" in the README.
+
 ## 0.6.5
 
 ### Changed

@@ -70,6 +70,8 @@ mod diff;
 mod embedded;
 mod error;
 mod eviction;
+#[cfg(feature = "ffi")]
+pub mod ffi;
 mod graph;
 mod jsonnet;
 mod loader;

@@ -2122,12 +2122,14 @@ dependencies = [
 
 [[package]]
 name = "sptesting"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "flate2",
  "futures",
+ "http",
  "jrsonnet-evaluator",
  "jrsonnet-gcmodule",
  "jrsonnet-interner",
@@ -2156,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "sptesting_macros"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "proc-macro2",
