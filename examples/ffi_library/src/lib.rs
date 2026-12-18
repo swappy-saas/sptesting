@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `GET /members` | names of the members, in insertion order |
 //! | `POST /members` | needs `Authorization: Bearer <token>`; adds the member `{"first_name": …}`, sends a push notification, an email and a Slack message |
+//! | `GET /uri` | answers with the complete URI of the request |
 //! | `POST /echo` | answers with the body and the `content-type` of the request, and a repeated header |
 
 use serde_json::{Value, json};
@@ -95,6 +96,13 @@ impl FfiApp for LibraryApp {
                 &json!({ "error": "login first" }),
             )),
             (&Method::GET, "/members") => self.members().await,
+            (&Method::GET, "/uri") => Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "uri": request.uri().to_string(),
+                    "host": request.uri().host(),
+                }),
+            )),
             (&Method::POST, "/echo") => {
                 let content_type = request
                     .headers()

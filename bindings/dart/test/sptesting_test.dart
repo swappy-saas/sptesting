@@ -105,6 +105,17 @@ void main() {
     },
   );
 
+  test('the application receives the complete URL', () async {
+    final client = SptestingHttpClient(open());
+    final response = await client.get(
+      Uri.parse('https://api.library.test/uri?page=2'),
+    );
+    expect(jsonDecode(response.body), {
+      'uri': 'https://api.library.test/uri?page=2',
+      'host': 'api.library.test',
+    });
+  });
+
   test('a multipart request goes through', () async {
     final client = SptestingHttpClient(open());
     final bytes = List.generate(64, (index) => 255 - index);

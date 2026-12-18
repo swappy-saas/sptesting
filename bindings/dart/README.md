@@ -57,8 +57,8 @@ void main() {
 ```
 
 `SptestingHttpClient` is an `http.BaseClient`: hand it to the code under test in place of
-`http.Client()`. Only the path and the query of the URLs reach the application. Bodies are
-sent as bytes, so JSON, binary and `http.MultipartRequest` all work. Closing the client does not
+`http.Client()`. The complete URL (scheme, host, path and query) reaches the application, which
+can route on the host. Bodies are sent as bytes, so JSON, binary and `http.MultipartRequest` all work. Closing the client does not
 close the session.
 
 With Flutter, the same code runs in `testWidgets`. The native calls are synchronous (they block
@@ -93,7 +93,7 @@ the next processes.
 
 ## Memory contract
 
-Arguments are copied to native UTF-8 strings (`toNativeUtf8`) and freed after each call. Every
+Arguments are copied to native UTF-8 strings (`toNativeUtf8`) and freed with `malloc.free` after each call. Every
 result of the library is a native string that the package decodes and releases with
 `sptesting_free`, whatever happens (`try`/`finally`). Nothing native is ever kept: there is
 nothing to free from your code.

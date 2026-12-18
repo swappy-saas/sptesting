@@ -117,6 +117,6 @@ T _withUtf8<T>(String value, T Function(Pointer<Utf8>) action) {
   try {
     return action(pointer);
   } finally {
-    calloc.free(pointer);
+    malloc.free(pointer);
   }
 }

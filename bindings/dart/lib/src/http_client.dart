@@ -3,8 +3,11 @@ import 'package:http/http.dart' as http;
 import 'session.dart';
 
 /// An `http` client whose requests are served in memory by the application of a
-/// [SptestingSession]. Use absolute URLs (`http://localhost/members`) or whatever base URL the
-/// code under test builds: only the path and the query reach the application.
+/// [SptestingSession].
+///
+/// The complete URL of the request (scheme, host, path and query) reaches the application, which
+/// receives it as an absolute URI: it can route on the host, for instance to serve several APIs
+/// from one library.
 ///
 /// Closing the client does not close the session.
 class SptestingHttpClient extends http.BaseClient {
