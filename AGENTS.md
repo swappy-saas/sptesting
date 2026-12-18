@@ -2,6 +2,15 @@
 
 Conventions for contributors and coding agents working on this repository.
 
+## Layout
+
+- `crates/sptesting`, `crates/sptesting_macros`: the Rust crates published on crates.io.
+- `examples/ffi_library`: example application (`cdylib`, not published) used by the tests of the
+  bindings.
+- `bindings/dart`: the Dart package `sptesting` (pub.dev), self-contained.
+- `.github/workflows`: `ci.yml` and `release.yml` (Rust), `bindings-dart.yml` and
+  `publish-dart.yml` (Dart); one pair per language.
+
 ## Language
 
 - Everything is written in **English**: code, comments, documentation, error and log
@@ -38,6 +47,17 @@ cargo test --workspace --all-features
 - The Redis tests download Valkey (Linux, macOS) or use the binary named by
   `SPTESTING_VALKEY_BIN`.
 - Clippy and the tests must pass without warnings or failures.
+
+Dart bindings, from `bindings/dart` (Dart SDK 3.14 or later), after
+`cargo build -p ffi_library` at the root:
+
+```sh
+dart pub get
+dart format --output=none --set-exit-if-changed .
+dart analyze --fatal-infos
+SPTESTING_EXAMPLE_LIB=../../target/debug/libffi_library.so dart test   # .dylib on macOS
+dart pub publish --dry-run
+```
 
 ## Compatibility rules
 
@@ -94,3 +114,17 @@ first.
    version. `.github/workflows/release.yml` checks that the tag
    matches the crate versions, gets a short-lived token from crates.io (Trusted Publishing) and
    publishes `sptesting_macros` then `sptesting`.
+
+## Releasing the Dart package
+
+The Dart package is versioned independently of the Rust crates (`bindings/dart/pubspec.yaml`)
+and published from tags `dart-vX.Y.Z`.
+
+1. **First publication (manual, once)**: pub.dev publishing can only be automated for an
+   existing package. From an up-to-date `main`, an owner runs `dart pub publish` in
+   `bindings/dart`. Then, on pub.dev, in the package's Admin tab, enable automated publishing
+   from GitHub Actions: repository `swappy-saas/sptesting`, tag pattern `dart-v{{version}}`.
+2. **Next releases**: add the notes to `bindings/dart/CHANGELOG.md`, bump `version` in
+   `bindings/dart/pubspec.yaml` (and the compatible sptesting versions in its README when the
+   bridge changes), merge into `main`, then push a tag `dart-vX.Y.Z` matching that version.
+   `.github/workflows/publish-dart.yml` publishes through OIDC.

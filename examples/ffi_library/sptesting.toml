@@ -1,0 +1,3 @@
+# Test project of the example library application (used by the tests of the bindings).
+schema = "fixture/schema.sql"
+scenarios = "fixture/scenarios"

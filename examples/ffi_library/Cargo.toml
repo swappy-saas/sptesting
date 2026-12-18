@@ -1,0 +1,18 @@
+[package]
+name = "ffi_library"
+description = "Example application of the sptesting native bridge, used by the tests of the language bindings."
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1.0.145"
+sptesting = { path = "../../crates/sptesting", features = ["ffi"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+
+[lints]
+workspace = true

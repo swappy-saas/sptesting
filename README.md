@@ -875,6 +875,10 @@ once, and never unwinds across the boundary: a panic becomes an error.
   `text`, `html`, `attachments` (`filename`, `content_type`, `body_base64`), `headers`.
   `slack`: `ts`, `channel`, `text`, `blocks`, `thread_ts`.
 
+Language bindings live in [`bindings/`](bindings): [`bindings/dart`](bindings/dart/README.md)
+(Dart and Flutter, on pub.dev as `sptesting`). A complete example application is in
+[`examples/ffi_library`](examples/ffi_library).
+
 Without the macro, `Project::close_scenario(ctx)` closes a context opened with
 `Project::open_scenario`, with the same cleanup as `Project::run`.
 
@@ -1048,8 +1052,9 @@ because the current project no longer uses it: another checkout may still need i
 
 ## Development
 
-The workspace has two crates: `crates/sptesting` (the library) and
-`crates/sptesting_macros` (the `#[scenario]` attribute).
+The workspace has two published crates: `crates/sptesting` (the library) and
+`crates/sptesting_macros` (the `#[scenario]` attribute), plus the unpublished example
+`examples/ffi_library`. The bindings for other languages are in `bindings/<language>`.
 
 ```sh
 cargo fmt --check
