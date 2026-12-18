@@ -45,7 +45,7 @@ data). sptesting addresses both:
 
 ```toml
 [dev-dependencies]
-sptesting = "0.6"
+sptesting = "0.7"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 
@@ -53,7 +53,8 @@ sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 sptesting 0.1.x requires sqlx 0.8. Version 0.3 changes the scenario format: tables move under
 a `pg` namespace (see [Scenario format](#scenario-format)). Version 0.5 adds the `s3` and
 `redis` namespaces and the embedded Postgres server; version 0.6 adds the `sftp` and
-`pennylane` namespaces and the push, mail and Slack mocks; see [CHANGELOG.md](CHANGELOG.md).
+`pennylane` namespaces and the push, mail and Slack mocks; version 0.7 adds
+`Project::close_scenario` and the `ffi` feature; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -801,6 +802,82 @@ async fn refreshes_the_late_loans_announcement(ctx: ScenarioContext) {
 }
 ```
 
+## Native bridge for other languages
+
+Tests written in another language (Dart through `dart:ffi`, Node, Python…) can drive an
+in-memory Rust HTTP application on a scenario, through a native library. This is the `ffi`
+cargo feature, off by default:
+
+```toml
+# Cargo.toml of a `cdylib` crate
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sptesting = { version = "0.7", features = ["ffi"] }
+```
+
+The application implements `sptesting::ffi::FfiApp`, then `sptesting::export_ffi!` generates
+the exported functions:
+
+```rust,ignore
+use sptesting::ScenarioContext;
+use sptesting::ffi::{BoxError, FfiApp, bytes::Bytes, http::{Request, Response}};
+
+struct Library { /* router, state… */ }
+
+impl FfiApp for Library {
+    /// Builds the application on a session: clone what it needs out of `ctx`
+    /// (`ctx.db()`, `ctx.push()`, `ctx.mail()`, `ctx.slack()`, `ctx.redis_url(…)`…).
+    async fn build(ctx: &ScenarioContext) -> Result<Self, BoxError> { /* … */ }
+
+    /// Handles an HTTP request in memory.
+    async fn handle(&self, request: Request<Bytes>) -> Response<Bytes> { /* … */ }
+
+    /// Token for a reference of the scenario, e.g. `@pg.members.alice`.
+    async fn login(&self, ctx: &ScenarioContext, reference: &str) -> Result<String, BoxError> {
+        /* … */
+    }
+}
+
+sptesting::export_ffi!(Library);
+```
+
+The library exports six C functions. Every function is **synchronous** (it blocks the calling
+thread on a process-wide multi-thread tokio runtime), can be called from several threads at
+once, and never unwinds across the boundary: a panic becomes an error.
+
+| function | arguments | result |
+|---|---|---|
+| `sptesting_open` | `root`, `scenario`, `today` (nullable, `YYYY-MM-DD`) | `{"session": 1}` |
+| `sptesting_login` | `session`, `reference` | `{"token": "…"}` |
+| `sptesting_request` | `session`, `request_json` | `{"status": 200, "headers": {…}, "body_base64": "…"}` |
+| `sptesting_outbox` | `session` | `{"push": […], "mail": […], "slack": […]}` |
+| `sptesting_close` | `session` | `{"closed": true}` |
+| `sptesting_free` | a pointer returned by the functions above | nothing |
+
+- **Memory**: arguments are NUL-terminated UTF-8 strings owned by the caller. Every function
+  but `sptesting_free` returns a NUL-terminated UTF-8 JSON string allocated by sptesting; free it
+  with `sptesting_free`, once (`NULL` is accepted).
+- **Errors**: any failure is `{"error": "<message>"}` in place of the result.
+- **Sessions**: `sptesting_open` starts from the directory `root` (where `sptesting.toml` is
+  looked up, as `Project::from_env`), opens the scenario with its own database copy (`mut`),
+  and builds the application. Sessions are independent. `sptesting_close` drops the copy and
+  empties the Redis databases of the scenario, like the end of a `mut` test; always call it. A
+  session used after its close is an error.
+- **Requests**: `{"method": "POST", "url": "/members?page=2", "headers": {"content-type": "…"},
+  "body_base64": "…"}` (`headers` and `body_base64` are optional). Bodies are base64, so
+  multipart and binary content go through unchanged. Response headers that occur several times
+  are joined with `, `. A request that cannot be built (unknown method, invalid URL, header or
+  base64) is an error, not a response.
+- **Outbox**: what the application sent through the mocks of the session, in order. `push`:
+  `token`, `title`, `body`, `data`. `mail`: `from`, `to`, `cc`, `bcc`, `reply_to`, `subject`,
+  `text`, `html`, `attachments` (`filename`, `content_type`, `body_base64`), `headers`.
+  `slack`: `ts`, `channel`, `text`, `blocks`, `thread_ts`.
+
+Without the macro, `Project::close_scenario(ctx)` closes a context opened with
+`Project::open_scenario`, with the same cleanup as `Project::run`.
+
 ## Embedded Postgres
 
 When `DATABASE_URL` is not set, sptesting uses its own Postgres server (PostgreSQL 18.7, from
@@ -976,8 +1053,8 @@ The workspace has two crates: `crates/sptesting` (the library) and
 
 ```sh
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace   # embedded Postgres, or DATABASE_URL=… for a server of your own
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features   # embedded Postgres, or DATABASE_URL=… for a server of your own
 ```
 
 Clippy denies `unwrap` and `expect` everywhere, tests included. See [AGENTS.md](AGENTS.md) for

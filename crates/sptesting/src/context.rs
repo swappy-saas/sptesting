@@ -13,7 +13,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::dataset::{Dataset, IdValue, Reference, parse_reference};
-use crate::error::ScenarioError;
+use crate::error::{Result, ScenarioError};
 use crate::mail::Mailbox;
 use crate::pennylane::PennylaneStore;
 use crate::project::Project;
@@ -332,6 +332,35 @@ enum Failure {
 }
 
 impl Project {
+    /// Closes a scenario opened by [`Project::open_scenario`], with the cleanup [`Project::run`]
+    /// does at the end of a test: a `mut` copy is dropped and the Redis databases of the
+    /// scenario are emptied and returned to the server.
+    ///
+    /// Both steps are always attempted; the first error is returned.
+    pub async fn close_scenario(&self, ctx: ScenarioContext) -> Result<()> {
+        ctx.pool.close().await;
+        self.release(ctx.access, &ctx.database, ctx.redis.as_ref())
+            .await
+    }
+
+    /// Drops the `mut` copy `database` and empties the Redis databases of `redis`.
+    async fn release(
+        &self,
+        access: Access,
+        database: &str,
+        redis: Option<&RedisLease>,
+    ) -> Result<()> {
+        let dropped = match access {
+            Access::Mutable => self.drop_copy(database).await,
+            Access::ReadOnly => Ok(()),
+        };
+        let emptied = match redis {
+            Some(redis) => valkey::release(redis).await,
+            None => Ok(()),
+        };
+        dropped.and(emptied)
+    }
+
     /// Runs `body` on the scenario `scenario` (`today` freezes the date of the context). A `mut`
     /// copy is dropped and the Redis databases are emptied at the end, even if `body` panics or
     /// returns an error; the failure is then propagated as a panic.
@@ -356,15 +385,8 @@ impl Project {
             Ok(outcome) => outcome.into_failure().err().map(Failure::Error),
             Err(payload) => Some(Failure::Panic(payload)),
         };
-        if access == Access::Mutable
-            && let Err(error) = self.drop_copy(&database).await
-        {
-            warn!(%database, %error, "sptesting: cannot drop the test database");
-        }
-        if let Some(redis) = &redis
-            && let Err(error) = valkey::release(redis).await
-        {
-            warn!(%error, "sptesting: cannot empty the Redis databases of the test");
+        if let Err(error) = self.release(access, &database, redis.as_ref()).await {
+            warn!(%error, "sptesting: cannot release the resources of the test");
         }
         let Some(failure) = failure else {
             return;

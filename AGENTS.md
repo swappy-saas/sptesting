@@ -28,8 +28,8 @@ Conventions for contributors and coding agents working on this repository.
 
 ```sh
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 ```
 
 - Without `DATABASE_URL`, the tests run on the embedded Postgres server (under
